@@ -1,0 +1,8 @@
+[package]
+name = "reoxide-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core binary loader, multi-arch disassembler, IR lifter, analyzer, and idiomatic C decompiler"
+
+[dependencies]

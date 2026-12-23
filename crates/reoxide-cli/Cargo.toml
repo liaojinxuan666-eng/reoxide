@@ -1,0 +1,13 @@
+[package]
+name = "reoxide-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for the ReOxide disassembler and decompiler"
+
+[[bin]]
+name = "reoxide"
+path = "src/main.rs"
+
+[dependencies]
+reoxide-core = { path = "../reoxide-core" }

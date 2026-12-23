@@ -1,0 +1,1493 @@
+pub mod naming;
+
+use crate::ir::{CallTarget, CType, Expr, GlobalDef, GlobalInit, IrFunction, StructDef, UnOp, VarId};
+use crate::structuring::CStmt;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub struct EmitOptions {
+    pub include_header_comment: bool,
+    pub emit_structs: bool,
+    pub emit_globals: bool,
+}
+
+impl Default for EmitOptions {
+    fn default() -> Self {
+        Self {
+            include_header_comment: false,
+            emit_structs: true,
+            emit_globals: true,
+        }
+    }
+}
+
+/// Emits C `static` global variable and `.rodata` constant lookup table definitions.
+pub fn emit_global_defs(globals: &[GlobalDef]) -> String {
+    let mut out = String::new();
+    for g in globals {
+        let qual = if g.is_const { "static const " } else { "static " };
+        let ty_s = g.ty.to_c_type();
+        if let Some(len) = g.array_len {
+            match &g.init {
+                GlobalInit::IntArray(vals) => {
+                    let elems: Vec<String> = vals.iter().map(|v| v.to_string()).collect();
+                    out.push_str(&format!(
+                        "{qual}{ty_s} {}[{len}] = {{{}}};\n",
+                        g.name,
+                        elems.join(", ")
+                    ));
+                }
+                GlobalInit::FloatArray(vals) => {
+                    let bits = g.ty.bit_width();
+                    let elems: Vec<String> =
+                        vals.iter().map(|&v| format_c_float(v, bits)).collect();
+                    out.push_str(&format!(
+                        "{qual}{ty_s} {}[{len}] = {{{}}};\n",
+                        g.name,
+                        elems.join(", ")
+                    ));
+                }
+                _ => {
+                    out.push_str(&format!("{qual}{ty_s} {}[{len}];\n", g.name));
+                }
+            }
+        } else {
+            match &g.init {
+                GlobalInit::Int(v) => {
+                    out.push_str(&format!("{qual}{ty_s} {} = {v};\n", g.name));
+                }
+                GlobalInit::Float(v) => {
+                    let fs = format_c_float(*v, g.ty.bit_width());
+                    out.push_str(&format!("{qual}{ty_s} {} = {fs};\n", g.name));
+                }
+                GlobalInit::Zero => {
+                    if g.ty.is_float() {
+                        let z = format_c_float(0.0, g.ty.bit_width());
+                        out.push_str(&format!("{qual}{ty_s} {} = {z};\n", g.name));
+                    } else {
+                        out.push_str(&format!("{qual}{ty_s} {} = 0;\n", g.name));
+                    }
+                }
+                _ => {
+                    out.push_str(&format!("{qual}{ty_s} {};\n", g.name));
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Emits C `typedef struct` definitions with ABI-exact natural alignment and explicit padding only when needed.
+pub fn emit_struct_defs(structs: &[StructDef]) -> String {
+    let mut out = String::new();
+    for s in structs {
+        out.push_str(&format!("typedef struct {} {{\n", s.name));
+        let mut cur_off: i64 = 0;
+        for f in &s.fields {
+            let align = c_type_align(&f.ty) as i64;
+            let aligned_cur = if align > 1 {
+                (cur_off + align - 1) & !(align - 1)
+            } else {
+                cur_off
+            };
+            if f.offset > aligned_cur {
+                let gap = f.offset - cur_off;
+                out.push_str(&format!("    char _pad_{cur_off:x}[{gap}];\n"));
+            }
+            out.push_str(&format!("    {};\n", f.ty.format_decl(&f.name)));
+            cur_off = f.offset + f.ty.byte_size() as i64;
+        }
+        out.push_str(&format!("}} {};\n\n", s.name));
+    }
+    out
+}
+
+fn c_type_align(ty: &CType) -> u64 {
+    match ty {
+        CType::Ptr { .. } => 8,
+        CType::Int { bits, .. } | CType::Float { bits } | CType::Unknown(bits) => {
+            (*bits as u64 / 8).clamp(1, 8)
+        }
+        _ => 1,
+    }
+}
+
+/// Emits clean, compilable, idiomatic C source code from a structured function AST.
+pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> String {
+    let names = naming::assign_semantic_names(func, ast);
+    let param_set: HashSet<VarId> = func.params.iter().map(|p| p.id).collect();
+
+    // Detect contiguous stack arrays whose base address is taken (`int nums[5] = {5, 1, 4, 2, 3};`).
+    let stack_arrays = detect_stack_arrays(ast, func);
+    let mut array_member_slots: HashSet<VarId> = HashSet::new();
+    let mut array_by_base: HashMap<VarId, StackArray> = HashMap::new();
+    let mut array_slot_index: HashMap<VarId, (String, usize)> = HashMap::new();
+    for arr in stack_arrays {
+        for (i, &s) in arr.slots.iter().enumerate() {
+            array_member_slots.insert(s);
+            array_slot_index.insert(s, (arr.name.clone(), i));
+        }
+        array_by_base.insert(arr.base_slot, arr);
+    }
+
+    // Collect all local variables referenced in the AST (excluding params and synthesized stack array slots).
+    let mut all_locals: Vec<VarId> = Vec::new();
+    let mut seen_locals: BTreeSet<VarId> = BTreeSet::new();
+    collect_locals_in_stmts(ast, &param_set, &mut all_locals, &mut seen_locals);
+    all_locals.retain(|v| !array_member_slots.contains(v));
+
+    // Determine which locals can be declared inline (`for (int i = ...)` or block-scoped `int tmp = ...`).
+    let mut for_scoped_vars: HashSet<VarId> = HashSet::new();
+    let mut inline_block_vars: HashSet<VarId> = HashSet::new();
+    classify_local_declarations(
+        ast,
+        &all_locals,
+        &mut for_scoped_vars,
+        &mut inline_block_vars,
+    );
+
+    let hoisted_locals: Vec<VarId> = all_locals
+        .iter()
+        .copied()
+        .filter(|v| !for_scoped_vars.contains(v) && !inline_block_vars.contains(v))
+        .collect();
+
+    let mut out = String::new();
+    if opts.emit_structs && !func.structs.is_empty() {
+        out.push_str(&emit_struct_defs(&func.structs));
+    }
+    if opts.emit_globals && !func.globals.is_empty() {
+        out.push_str(&emit_global_defs(&func.globals));
+    }
+    if opts.include_header_comment {
+        out.push_str(&format!(
+            "// Function: {} @ {:#x} ({})\n",
+            func.name, func.addr, func.arch
+        ));
+    }
+
+    // Function signature
+    let ret_ty = if func.name == "main" {
+        "int".to_string()
+    } else {
+        func.ret_type.to_c_type()
+    };
+
+    let params_str = if func.params.is_empty() {
+        "void".to_string()
+    } else {
+        func.params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let pname = names.get(&p.id).cloned().unwrap_or_else(|| format!("arg{idx}"));
+                if func.name == "main" && func.params.len() == 2 {
+                    if idx == 0 {
+                        format!("int {pname}")
+                    } else {
+                        format!("char **{pname}")
+                    }
+                } else {
+                    p.ty.format_decl(&pname)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if ret_ty.ends_with('*') {
+        out.push_str(&format!("{ret_ty}{}({params_str}) {{\n", func.name));
+    } else {
+        out.push_str(&format!("{ret_ty} {}({params_str}) {{\n", func.name));
+    }
+
+    let mut declared: HashSet<VarId> = param_set;
+    // Emit only truly hoisted local declarations.
+    for v in &hoisted_locals {
+        let ty = var_c_type(*v, func);
+        let vname = names.get(v).cloned().unwrap_or_else(|| v.to_string());
+        out.push_str(&format!("    {};\n", ty.format_decl(&vname)));
+        declared.insert(*v);
+    }
+
+    let mut emitter = Emitter {
+        func,
+        names: &names,
+        for_scoped_vars: &for_scoped_vars,
+        inline_block_vars: &inline_block_vars,
+        array_by_base: &array_by_base,
+        array_member_slots: &array_member_slots,
+        array_slot_index: &array_slot_index,
+        array_init_consumed: HashSet::new(),
+        emitted_arrays: HashSet::new(),
+        declared,
+        out,
+    };
+
+    emitter.emit_stmts(ast, 1, true);
+    emitter.out.push_str("}\n");
+    emitter.out
+}
+
+#[derive(Clone)]
+struct StackArray {
+    base_slot: VarId,
+    slots: Vec<VarId>,
+    elem_ty: CType,
+    name: String,
+    init_exprs: Vec<Expr>,
+}
+
+struct Emitter<'a> {
+    func: &'a IrFunction,
+    names: &'a HashMap<VarId, String>,
+    for_scoped_vars: &'a HashSet<VarId>,
+    inline_block_vars: &'a HashSet<VarId>,
+    array_by_base: &'a HashMap<VarId, StackArray>,
+    array_member_slots: &'a HashSet<VarId>,
+    array_slot_index: &'a HashMap<VarId, (String, usize)>,
+    array_init_consumed: HashSet<VarId>,
+    emitted_arrays: HashSet<VarId>,
+    declared: HashSet<VarId>,
+    out: String,
+}
+
+impl<'a> Emitter<'a> {
+    fn indent(&mut self, level: usize) {
+        for _ in 0..level {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn var_name(&self, v: VarId) -> String {
+        if let Some((arr_name, idx)) = self.array_slot_index.get(&v) {
+            return format!("{arr_name}[{idx}]");
+        }
+        self.names
+            .get(&v)
+            .cloned()
+            .unwrap_or_else(|| v.to_string())
+    }
+
+    fn emit_stmts(&mut self, stmts: &[CStmt], level: usize, is_top_level: bool) {
+        for st in stmts {
+            self.emit_stmt(st, level, is_top_level);
+        }
+    }
+
+    fn emit_stmt(&mut self, st: &CStmt, level: usize, is_top_level: bool) {
+        match st {
+            CStmt::Assign { dst, value } => {
+                // Handle synthesized stack array declarations (consume only first init per slot).
+                if is_top_level
+                    && self.array_member_slots.contains(dst)
+                    && self.array_init_consumed.insert(*dst)
+                {
+                    if let Some(arr) = self.array_by_base.get(dst) {
+                        if self.emitted_arrays.insert(*dst) {
+                            self.indent(level);
+                            let is_fp = arr.elem_ty.is_float();
+                            let inits: Vec<String> = arr
+                                .init_exprs
+                                .iter()
+                                .map(|e| self.format_expr_ctx(e, 0, is_fp))
+                                .collect();
+                            self.out.push_str(&format!(
+                                "{} {}[{}] = {{{}}};\n",
+                                arr.elem_ty.to_c_type(),
+                                arr.name,
+                                arr.slots.len(),
+                                inits.join(", ")
+                            ));
+                        }
+                    }
+                    return;
+                }
+
+                self.indent(level);
+                let vname = self.var_name(*dst);
+                let dst_is_fp = var_c_type(*dst, self.func).is_float();
+                let rhs = self.format_expr_ctx(value, 0, dst_is_fp);
+                if self.inline_block_vars.contains(dst) && self.declared.insert(*dst) {
+                    let ty = var_c_type(*dst, self.func);
+                    self.out
+                        .push_str(&format!("{} = {rhs};\n", ty.format_decl(&vname)));
+                } else {
+                    self.out.push_str(&format!("{vname} = {rhs};\n"));
+                }
+            }
+            CStmt::CompoundAssign { dst, op, value } => {
+                self.indent(level);
+                let vname = self.var_name(*dst);
+                let dst_is_fp = op.is_float() || var_c_type(*dst, self.func).is_float();
+                let rhs = self.format_expr_ctx(value, 0, dst_is_fp);
+                self.out
+                    .push_str(&format!("{vname} {}= {rhs};\n", op.c_symbol()));
+            }
+            CStmt::IncDec { dst, is_inc } => {
+                self.indent(level);
+                let vname = self.var_name(*dst);
+                let op = if *is_inc { "++" } else { "--" };
+                self.out.push_str(&format!("{vname}{op};\n"));
+            }
+            CStmt::Store { addr, bits, value } => {
+                self.indent(level);
+                if let Expr::AddrOf(inner) = addr {
+                    if let Expr::GlobalSym { name, .. } = inner.as_ref() {
+                        let is_fp = self
+                            .func
+                            .globals
+                            .iter()
+                            .find(|g| g.name == *name)
+                            .map(|g| g.ty.is_float())
+                            .unwrap_or(false);
+                        if let Expr::Binary {
+                            op: bop,
+                            lhs,
+                            rhs,
+                            ..
+                        } = value
+                        {
+                            let self_lhs = matches!(
+                                lhs.as_ref(),
+                                Expr::GlobalSym { name: gn, .. } if gn == name
+                            );
+                            let self_rhs = matches!(
+                                rhs.as_ref(),
+                                Expr::GlobalSym { name: gn, .. } if gn == name
+                            );
+                            if self_lhs {
+                                if matches!(bop, crate::ir::BinOp::Add)
+                                    && matches!(rhs.as_ref(), Expr::IntLit { value: 1, .. })
+                                {
+                                    self.out.push_str(&format!("{name}++;\n"));
+                                    return;
+                                }
+                                if matches!(bop, crate::ir::BinOp::Sub)
+                                    && matches!(rhs.as_ref(), Expr::IntLit { value: 1, .. })
+                                {
+                                    self.out.push_str(&format!("{name}--;\n"));
+                                    return;
+                                }
+                                let r = self.format_expr_ctx(rhs, 0, is_fp || bop.is_float());
+                                self.out.push_str(&format!("{name} {}= {r};\n", bop.c_symbol()));
+                                return;
+                            }
+                            if self_rhs && bop.is_commutative() {
+                                if matches!(bop, crate::ir::BinOp::Add)
+                                    && matches!(lhs.as_ref(), Expr::IntLit { value: 1, .. })
+                                {
+                                    self.out.push_str(&format!("{name}++;\n"));
+                                    return;
+                                }
+                                let l = self.format_expr_ctx(lhs, 0, is_fp || bop.is_float());
+                                self.out.push_str(&format!("{name} {}= {l};\n", bop.c_symbol()));
+                                return;
+                            }
+                        }
+                        let rhs = self.format_expr_ctx(value, 0, is_fp);
+                        self.out.push_str(&format!("{name} = {rhs};\n"));
+                        return;
+                    }
+                }
+                let rhs = self.format_expr(value, 0);
+                if let Expr::Var { id, .. } = addr {
+                    if self.func.var_types.get(id).map_or(false, |t| t.is_pointer()) {
+                        let pname = self.var_name(*id);
+                        self.out.push_str(&format!("*{pname} = {rhs};\n"));
+                        return;
+                    }
+                }
+                let ty = CType::Int {
+                    bits: *bits,
+                    signed: true,
+                };
+                let addr_s = self.format_expr(addr, 14);
+                self.out
+                    .push_str(&format!("*({} *){addr_s} = {rhs};\n", ty.to_c_type()));
+            }
+            CStmt::ArrayStore { base, index, value } => {
+                self.indent(level);
+                let b = self.format_expr(base, 15);
+                let idx = self.format_expr(index, 0);
+                let val = self.format_expr(value, 0);
+                self.out.push_str(&format!("{b}[{idx}] = {val};\n"));
+            }
+            CStmt::FieldStore {
+                base,
+                field,
+                is_arrow,
+                value,
+            } => {
+                self.indent(level);
+                let b = self.format_expr(base, 15);
+                let op = if *is_arrow { "->" } else { "." };
+                if let Expr::Binary {
+                    op: bop,
+                    lhs,
+                    rhs,
+                    ..
+                } = value
+                {
+                    let is_self_lhs = matches!(
+                        lhs.as_ref(),
+                        Expr::FieldAccess { base: fb, field: ff, .. }
+                            if fb.as_ref() == base && ff == field
+                    );
+                    let is_self_rhs = matches!(
+                        rhs.as_ref(),
+                        Expr::FieldAccess { base: fb, field: ff, .. }
+                            if fb.as_ref() == base && ff == field
+                    );
+                    if is_self_lhs {
+                        let r = self.format_expr(rhs, 0);
+                        self.out
+                            .push_str(&format!("{b}{op}{field} {}= {r};\n", bop.c_symbol()));
+                        return;
+                    }
+                    if is_self_rhs && bop.is_commutative() {
+                        let l = self.format_expr(lhs, 0);
+                        self.out
+                            .push_str(&format!("{b}{op}{field} {}= {l};\n", bop.c_symbol()));
+                        return;
+                    }
+                }
+                let val = self.format_expr(value, 0);
+                self.out.push_str(&format!("{b}{op}{field} = {val};\n"));
+            }
+            CStmt::ExprStmt(e) => {
+                self.indent(level);
+                let s = self.format_expr(e, 0);
+                self.out.push_str(&format!("{s};\n"));
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.indent(level);
+                self.emit_if_chain(cond, then_body, else_body, level);
+            }
+            CStmt::While { cond, body } => {
+                self.indent(level);
+                let c = self.format_cond(cond);
+                self.out.push_str(&format!("while ({c}) {{\n"));
+                self.emit_stmts(body, level + 1, false);
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+            CStmt::DoWhile { body, cond } => {
+                self.indent(level);
+                self.out.push_str("do {\n");
+                self.emit_stmts(body, level + 1, false);
+                self.indent(level);
+                let c = self.format_cond(cond);
+                self.out.push_str(&format!("}} while ({c});\n"));
+            }
+            CStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.indent(level);
+                let init_s = match init {
+                    Some(st) => self.format_for_init(st),
+                    None => String::new(),
+                };
+                let cond_s = self.format_cond(cond);
+                let step_s = match step {
+                    Some(st) => self.format_for_step(st),
+                    None => String::new(),
+                };
+                self.out
+                    .push_str(&format!("for ({init_s}; {cond_s}; {step_s}) {{\n"));
+                self.emit_stmts(body, level + 1, false);
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+            CStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                self.indent(level);
+                let e = self.format_expr(expr, 0);
+                self.out.push_str(&format!("switch ({e}) {{\n"));
+                for (vals, body) in cases {
+                    for v in vals {
+                        self.indent(level);
+                        self.out.push_str(&format!("case {v}:\n"));
+                    }
+                    self.emit_stmts(body, level + 1, false);
+                    if !crate::structuring::body_always_exits(body) {
+                        self.indent(level + 1);
+                        self.out.push_str("break;\n");
+                    }
+                }
+                if let Some(def) = default {
+                    self.indent(level);
+                    self.out.push_str("default:\n");
+                    self.emit_stmts(def, level + 1, false);
+                    if !crate::structuring::body_always_exits(def) {
+                        self.indent(level + 1);
+                        self.out.push_str("break;\n");
+                    }
+                }
+                self.indent(level);
+                self.out.push_str("}\n");
+            }
+            CStmt::Break => {
+                self.indent(level);
+                self.out.push_str("break;\n");
+            }
+            CStmt::Continue => {
+                self.indent(level);
+                self.out.push_str("continue;\n");
+            }
+            CStmt::Return(opt) => {
+                self.indent(level);
+                match opt {
+                    Some(e) => {
+                        let s = self.format_expr(e, 0);
+                        self.out.push_str(&format!("return {s};\n"));
+                    }
+                    None => self.out.push_str("return;\n"),
+                }
+            }
+            CStmt::Label(addr) => {
+                self.out.push_str(&format!("L_{addr:x}:\n"));
+            }
+            CStmt::Goto(addr) => {
+                self.indent(level);
+                self.out.push_str(&format!("goto L_{addr:x};\n"));
+            }
+        }
+    }
+
+    fn emit_if_chain(
+        &mut self,
+        cond: &Expr,
+        then_body: &[CStmt],
+        else_body: &[CStmt],
+        level: usize,
+    ) {
+        let c = self.format_cond(cond);
+        self.out.push_str(&format!("if ({c}) {{\n"));
+        self.emit_stmts(then_body, level + 1, false);
+        if else_body.is_empty() {
+            self.indent(level);
+            self.out.push_str("}\n");
+        } else if else_body.len() == 1 {
+            if let CStmt::If {
+                cond: ec,
+                then_body: et,
+                else_body: ee,
+            } = &else_body[0]
+            {
+                self.indent(level);
+                self.out.push_str("} else ");
+                self.emit_if_chain(ec, et, ee, level);
+                return;
+            }
+            self.indent(level);
+            self.out.push_str("} else {\n");
+            self.emit_stmts(else_body, level + 1, false);
+            self.indent(level);
+            self.out.push_str("}\n");
+        } else {
+            self.indent(level);
+            self.out.push_str("} else {\n");
+            self.emit_stmts(else_body, level + 1, false);
+            self.indent(level);
+            self.out.push_str("}\n");
+        }
+    }
+
+    fn format_for_init(&mut self, st: &CStmt) -> String {
+        if let CStmt::Assign { dst, value } = st {
+            let vname = self.var_name(*dst);
+            let rhs = self.format_expr(value, 0);
+            if self.for_scoped_vars.contains(dst) && self.declared.insert(*dst) {
+                let ty = var_c_type(*dst, self.func);
+                return format!("{} = {rhs}", ty.format_decl(&vname));
+            }
+            return format!("{vname} = {rhs}");
+        }
+        String::new()
+    }
+
+    fn format_for_step(&self, st: &CStmt) -> String {
+        match st {
+            CStmt::IncDec { dst, is_inc } => {
+                let vname = self.var_name(*dst);
+                if *is_inc {
+                    format!("{vname}++")
+                } else {
+                    format!("{vname}--")
+                }
+            }
+            CStmt::CompoundAssign { dst, op, value } => {
+                let vname = self.var_name(*dst);
+                let rhs = self.format_expr(value, 0);
+                format!("{vname} {}= {rhs}", op.c_symbol())
+            }
+            CStmt::Assign { dst, value } => {
+                let vname = self.var_name(*dst);
+                let rhs = self.format_expr(value, 0);
+                format!("{vname} = {rhs}")
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn format_cond(&self, cond: &Expr) -> String {
+        if let Expr::Compare { op, lhs, rhs } = cond {
+            if is_char_expr(lhs) {
+                if let Expr::IntLit { value, .. } = rhs.as_ref() {
+                    if *value == 0 {
+                        let l = self.format_expr(lhs, 9);
+                        return format!("{l} {} '\\0'", op.c_symbol());
+                    }
+                    if (*value >= 0x20 && *value <= 0x7E)
+                        && (*value as u8 != b'\'' && *value as u8 != b'\\')
+                    {
+                        let l = self.format_expr(lhs, 9);
+                        return format!("{l} {} '{}'", op.c_symbol(), *value as u8 as char);
+                    }
+                }
+            }
+            // Format pointer null check cleanly as `head != NULL` / `head == NULL`!
+            if matches!(op, crate::ir::CmpOp::Eq | crate::ir::CmpOp::Ne)
+                && self.is_pointer_expr(lhs)
+                && matches!(rhs.as_ref(), Expr::IntLit { value: 0, .. })
+            {
+                let l = self.format_expr(lhs, 9);
+                return format!("{l} {} NULL", op.c_symbol());
+            }
+        }
+        self.format_expr(cond, 0)
+    }
+
+    fn is_pointer_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var { id, .. } => self
+                .func
+                .var_types
+                .get(id)
+                .map_or(false, |t| t.is_pointer()),
+            Expr::FieldAccess { field, .. } => field == "next",
+            _ => false,
+        }
+    }
+
+    fn format_expr(&self, expr: &Expr, parent_prec: u8) -> String {
+        self.format_expr_ctx(expr, parent_prec, false)
+    }
+
+    fn format_expr_ctx(&self, expr: &Expr, parent_prec: u8, expect_float: bool) -> String {
+        match expr {
+            Expr::Var { id, .. } => self.var_name(*id),
+            Expr::IntLit { value, .. } => format!("{value}"),
+            Expr::FloatLit { value, bits } => format_c_float(*value, *bits),
+            Expr::StringLit(s) => format_c_string(s),
+            Expr::GlobalSym { name, .. } => name.clone(),
+            Expr::AddrOf(inner) => {
+                if let Expr::Var { id, .. } = inner.as_ref() {
+                    if let Some(arr) = self.array_by_base.get(id) {
+                        return arr.name.clone();
+                    }
+                }
+                let s = self.format_expr(inner, 14);
+                let out = format!("&{s}");
+                wrap_if(out, 14, parent_prec)
+            }
+            Expr::Load { addr, bits, signed } => {
+                if let Expr::Var { id, .. } = addr.as_ref() {
+                    if self.func.var_types.get(id).map_or(false, |t| t.is_pointer()) {
+                        let out = format!("*{}", self.var_name(*id));
+                        return wrap_if(out, 14, parent_prec);
+                    }
+                }
+                let ty = if expect_float && (*bits == 32 || *bits == 64) {
+                    CType::Float { bits: *bits }
+                } else {
+                    CType::Int {
+                        bits: *bits,
+                        signed: *signed,
+                    }
+                };
+                let a = self.format_expr(addr, 14);
+                let prefix = if expect_float { "const " } else { "" };
+                let out = format!("*({prefix}{} *){a}", ty.to_c_type());
+                wrap_if(out, 14, parent_prec)
+            }
+            Expr::ArrayIndex {
+                base,
+                index,
+                elem_bits,
+                elem_signed,
+            } => {
+                let idx = self.format_expr(index, 0);
+                if let Expr::IntLit { value, .. } = base.as_ref() {
+                    let ty = if expect_float && (*elem_bits == 32 || *elem_bits == 64) {
+                        CType::Float { bits: *elem_bits }
+                    } else {
+                        CType::Int {
+                            bits: *elem_bits,
+                            signed: *elem_signed,
+                        }
+                    };
+                    return format!("((const {} *){:#x})[{idx}]", ty.to_c_type(), *value as u64);
+                }
+                let b = self.format_expr(base, 15);
+                format!("{b}[{idx}]")
+            }
+            Expr::FieldAccess {
+                base,
+                field,
+                is_arrow,
+                ..
+            } => {
+                let b = self.format_expr(base, 15);
+                let op = if *is_arrow { "->" } else { "." };
+                format!("{b}{op}{field}")
+            }
+            Expr::Unary { op, expr, .. } => {
+                let sym = match op {
+                    UnOp::Neg => "-",
+                    UnOp::BitNot => "~",
+                    UnOp::LogNot => "!",
+                };
+                let inner = self.format_expr_ctx(expr, 14, expect_float);
+                let out = format!("{sym}{inner}");
+                wrap_if(out, 14, parent_prec)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let prec = op.precedence();
+                let is_fp = op.is_float();
+                let is_bit_or_shift = matches!(
+                    op,
+                    crate::ir::BinOp::Shl
+                        | crate::ir::BinOp::Shr
+                        | crate::ir::BinOp::Sar
+                        | crate::ir::BinOp::BitAnd
+                        | crate::ir::BinOp::BitOr
+                        | crate::ir::BinOp::BitXor
+                );
+                let l_prec = if is_bit_or_shift { prec.max(13) } else { prec };
+                let l = self.format_expr_ctx(lhs, l_prec, is_fp);
+                let r_prec = if is_bit_or_shift {
+                    prec.max(13)
+                } else if op.is_commutative() {
+                    prec
+                } else {
+                    prec + 1
+                };
+                let r = self.format_expr_ctx(rhs, r_prec, is_fp);
+                let out = format!("{l} {} {r}", op.c_symbol());
+                wrap_if(out, prec, parent_prec)
+            }
+            Expr::Compare { op, lhs, rhs } => {
+                let prec = match op {
+                    crate::ir::CmpOp::Eq | crate::ir::CmpOp::Ne => 9,
+                    _ => 10,
+                };
+                let l = self.format_expr(lhs, prec + 1);
+                let r = if is_char_expr(lhs) {
+                    if let Expr::IntLit { value: 0, .. } = rhs.as_ref() {
+                        "'\\0'".to_string()
+                    } else if let Expr::IntLit { value, .. } = rhs.as_ref() {
+                        if *value >= 0x20 && *value <= 0x7E && *value as u8 != b'\'' && *value as u8 != b'\\' {
+                            format!("'{}'", *value as u8 as char)
+                        } else {
+                            self.format_expr(rhs, prec + 1)
+                        }
+                    } else {
+                        self.format_expr(rhs, prec + 1)
+                    }
+                } else {
+                    self.format_expr(rhs, prec + 1)
+                };
+                let out = format!("{l} {} {r}", op.c_symbol());
+                wrap_if(out, prec, parent_prec)
+            }
+            Expr::Cast { expr, ty, .. } => {
+                // Omit noisy widening casts like `(long)i` or `(int)c` when C implicitly promotes!
+                if !ty.is_pointer() && matches!(expr.as_ref(), Expr::Var { .. } | Expr::ArrayIndex { .. }) {
+                    if ty.bit_width() >= expr.bits() && ty.is_signed() {
+                        return self.format_expr_ctx(expr, parent_prec, ty.is_float());
+                    }
+                }
+                let inner = self.format_expr(expr, 14);
+                let out = format!("({}){inner}", ty.to_c_type());
+                wrap_if(out, 14, parent_prec)
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let c = self.format_expr(cond, 4);
+                let t = self.format_expr_ctx(then_expr, 3, expect_float);
+                let e = self.format_expr_ctx(else_expr, 3, expect_float);
+                let out = format!("{c} ? {t} : {e}");
+                wrap_if(out, 3, parent_prec)
+            }
+            Expr::Call { target, args, .. } => {
+                let callee = match target {
+                    CallTarget::Direct { addr, name } => name
+                        .clone()
+                        .unwrap_or_else(|| format!("sub_{addr:x}")),
+                    CallTarget::Indirect(e) => format!("(*{})", self.format_expr(e, 0)),
+                };
+                let args_s: Vec<String> = args.iter().map(|a| self.format_expr(a, 0)).collect();
+                format!("{callee}({})", args_s.join(", "))
+            }
+            Expr::FlagCond(_) => "0".into(),
+        }
+    }
+}
+
+fn wrap_if(s: String, prec: u8, parent_prec: u8) -> String {
+    if prec < parent_prec {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+fn is_char_expr(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::ArrayIndex { elem_bits: 8, .. } | Expr::Load { bits: 8, .. }
+    )
+}
+
+fn var_c_type(v: VarId, func: &IrFunction) -> CType {
+    func.var_types.get(&v).cloned().unwrap_or_else(CType::i32)
+}
+
+fn format_c_float(v: f64, bits: u8) -> String {
+    let mut s = format!("{v}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.push_str(".0");
+    }
+    if bits <= 32 {
+        s.push('f');
+    }
+    s
+}
+
+fn format_c_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn collect_locals_in_stmts(
+    stmts: &[CStmt],
+    params: &HashSet<VarId>,
+    out: &mut Vec<VarId>,
+    seen: &mut BTreeSet<VarId>,
+) {
+    for st in stmts {
+        match st {
+            CStmt::Assign { dst, value } | CStmt::CompoundAssign { dst, value, .. } => {
+                add_local(*dst, params, out, seen);
+                add_expr_locals(value, params, out, seen);
+            }
+            CStmt::IncDec { dst, .. } => add_local(*dst, params, out, seen),
+            CStmt::Store { addr, value, .. } => {
+                add_expr_locals(addr, params, out, seen);
+                add_expr_locals(value, params, out, seen);
+            }
+            CStmt::ArrayStore { base, index, value } => {
+                add_expr_locals(base, params, out, seen);
+                add_expr_locals(index, params, out, seen);
+                add_expr_locals(value, params, out, seen);
+            }
+            CStmt::FieldStore { base, value, .. } => {
+                add_expr_locals(base, params, out, seen);
+                add_expr_locals(value, params, out, seen);
+            }
+            CStmt::ExprStmt(e) | CStmt::Return(Some(e)) => {
+                add_expr_locals(e, params, out, seen);
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                add_expr_locals(cond, params, out, seen);
+                collect_locals_in_stmts(then_body, params, out, seen);
+                collect_locals_in_stmts(else_body, params, out, seen);
+            }
+            CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+                add_expr_locals(cond, params, out, seen);
+                collect_locals_in_stmts(body, params, out, seen);
+            }
+            CStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i_st) = init {
+                    collect_locals_in_stmts(std::slice::from_ref(i_st), params, out, seen);
+                }
+                add_expr_locals(cond, params, out, seen);
+                if let Some(s_st) = step {
+                    collect_locals_in_stmts(std::slice::from_ref(s_st), params, out, seen);
+                }
+                collect_locals_in_stmts(body, params, out, seen);
+            }
+            CStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                add_expr_locals(expr, params, out, seen);
+                for (_, b) in cases {
+                    collect_locals_in_stmts(b, params, out, seen);
+                }
+                if let Some(d) = default {
+                    collect_locals_in_stmts(d, params, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_local(v: VarId, params: &HashSet<VarId>, out: &mut Vec<VarId>, seen: &mut BTreeSet<VarId>) {
+    if !params.contains(&v) && seen.insert(v) {
+        out.push(v);
+    }
+}
+
+fn add_expr_locals(
+    e: &Expr,
+    params: &HashSet<VarId>,
+    out: &mut Vec<VarId>,
+    seen: &mut BTreeSet<VarId>,
+) {
+    let mut vars = Vec::new();
+    e.collect_vars(&mut vars);
+    for v in vars {
+        add_local(v, params, out, seen);
+    }
+}
+
+/// Detects contiguous stack arrays whose base address is taken (`int arr[5] = {5, 1, 4, 2, 3};`).
+fn detect_stack_arrays(ast: &[CStmt], func: &IrFunction) -> Vec<StackArray> {
+    let mut addr_taken_bases: BTreeSet<i64> = BTreeSet::new();
+    collect_addr_taken_stack_in_stmts(ast, &mut addr_taken_bases);
+    if addr_taken_bases.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect top-level assignments to Stack(off).
+    let mut top_stack_assigns: HashMap<i64, (usize, Expr)> = HashMap::new();
+    for (idx, st) in ast.iter().enumerate() {
+        if let CStmt::Assign {
+            dst: VarId::Stack(off),
+            value,
+        } = st
+        {
+            top_stack_assigns
+                .entry(*off)
+                .or_insert_with(|| (idx, value.clone()));
+        }
+    }
+
+    let mut arrays = Vec::new();
+    let mut used_offs: HashSet<i64> = HashSet::new();
+    let mut arr_idx = 0usize;
+
+    for &base_off in &addr_taken_bases {
+        if used_offs.contains(&base_off) || !top_stack_assigns.contains_key(&base_off) {
+            continue;
+        }
+        let elem_ty = var_c_type(VarId::Stack(base_off), func);
+        let stride = elem_ty.byte_size() as i64;
+        if stride == 0 {
+            continue;
+        }
+
+        let mut slots = Vec::new();
+        let mut init_exprs = Vec::new();
+        let mut cur_off = base_off;
+        while let Some((_, expr)) = top_stack_assigns.get(&cur_off) {
+            if used_offs.contains(&cur_off) {
+                break;
+            }
+            // Stop if we hit the start of another distinct address-taken local object or a different type!
+            if cur_off != base_off
+                && (addr_taken_bases.contains(&cur_off)
+                    || var_c_type(VarId::Stack(cur_off), func) != elem_ty)
+            {
+                break;
+            }
+            slots.push(VarId::Stack(cur_off));
+            init_exprs.push(expr.clone());
+            cur_off += stride;
+        }
+
+        if slots.len() >= 2 {
+            for &s in &slots {
+                if let VarId::Stack(o) = s {
+                    used_offs.insert(o);
+                }
+            }
+            let name = if arr_idx == 0 {
+                "nums".to_string()
+            } else {
+                format!("arr{}", arr_idx + 1)
+            };
+            arr_idx += 1;
+            arrays.push(StackArray {
+                base_slot: VarId::Stack(base_off),
+                slots,
+                elem_ty,
+                name,
+                init_exprs,
+            });
+        }
+    }
+    arrays
+}
+
+fn collect_addr_taken_stack_in_expr(e: &Expr, out: &mut BTreeSet<i64>) {
+    match e {
+        Expr::AddrOf(inner) => {
+            if let Expr::Var {
+                id: VarId::Stack(off),
+                ..
+            } = inner.as_ref()
+            {
+                out.insert(*off);
+            }
+            collect_addr_taken_stack_in_expr(inner, out);
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Load { addr: expr, .. } => {
+            collect_addr_taken_stack_in_expr(expr, out);
+        }
+        Expr::ArrayIndex { base, index, .. }
+        | Expr::Binary {
+            lhs: base,
+            rhs: index,
+            ..
+        }
+        | Expr::Compare {
+            lhs: base,
+            rhs: index,
+            ..
+        } => {
+            collect_addr_taken_stack_in_expr(base, out);
+            collect_addr_taken_stack_in_expr(index, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_addr_taken_stack_in_expr(cond, out);
+            collect_addr_taken_stack_in_expr(then_expr, out);
+            collect_addr_taken_stack_in_expr(else_expr, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_addr_taken_stack_in_expr(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_addr_taken_stack_in_stmts(stmts: &[CStmt], out: &mut BTreeSet<i64>) {
+    for st in stmts {
+        match st {
+            CStmt::Assign { value, .. }
+            | CStmt::CompoundAssign { value, .. }
+            | CStmt::ExprStmt(value)
+            | CStmt::Return(Some(value)) => collect_addr_taken_stack_in_expr(value, out),
+            CStmt::Store { addr, value, .. } => {
+                collect_addr_taken_stack_in_expr(addr, out);
+                collect_addr_taken_stack_in_expr(value, out);
+            }
+            CStmt::ArrayStore { base, index, value } => {
+                collect_addr_taken_stack_in_expr(base, out);
+                collect_addr_taken_stack_in_expr(index, out);
+                collect_addr_taken_stack_in_expr(value, out);
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_addr_taken_stack_in_expr(cond, out);
+                collect_addr_taken_stack_in_stmts(then_body, out);
+                collect_addr_taken_stack_in_stmts(else_body, out);
+            }
+            CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+                collect_addr_taken_stack_in_expr(cond, out);
+                collect_addr_taken_stack_in_stmts(body, out);
+            }
+            CStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i_st) = init {
+                    collect_addr_taken_stack_in_stmts(std::slice::from_ref(i_st), out);
+                }
+                collect_addr_taken_stack_in_expr(cond, out);
+                if let Some(s_st) = step {
+                    collect_addr_taken_stack_in_stmts(std::slice::from_ref(s_st), out);
+                }
+                collect_addr_taken_stack_in_stmts(body, out);
+            }
+            CStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                collect_addr_taken_stack_in_expr(expr, out);
+                for (_, b) in cases {
+                    collect_addr_taken_stack_in_stmts(b, out);
+                }
+                if let Some(d) = default {
+                    collect_addr_taken_stack_in_stmts(d, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Classifies locals into:
+/// - `for_scoped`: initialized in a `for (int i = ...)` header and never referenced outside.
+/// - `inline_block`: strictly confined to a single statement block where its first mention is `v = expr`.
+fn classify_local_declarations(
+    ast: &[CStmt],
+    locals: &[VarId],
+    for_scoped: &mut HashSet<VarId>,
+    inline_block: &mut HashSet<VarId>,
+) {
+    for &v in locals {
+        if is_only_used_in_single_for(ast, v) {
+            for_scoped.insert(v);
+        } else if is_inline_declarable_in_block(ast, v) {
+            inline_block.insert(v);
+        }
+    }
+}
+
+/// Returns true iff `target` is confined to a single block slice `B` (either `stmts` itself or one
+/// nested block inside it) where its very first mention in `B` is a direct `Assign { dst: target, value }`
+/// whose RHS does not read `target`.
+fn is_inline_declarable_in_block(stmts: &[CStmt], target: VarId) -> bool {
+    // Check if `target`'s first mention at THIS block level is a direct `Assign { dst: target, value }`.
+    let mut mentioned_directly = false;
+    for st in stmts {
+        let mut m = HashSet::new();
+        collect_all_mentioned_vars_stmt(st, &mut m);
+        if !m.contains(&target) {
+            continue;
+        }
+        if let CStmt::Assign { dst, value } = st {
+            if *dst == target && !value.references_var(target) {
+                return true;
+            }
+        }
+        // First mention is NOT a direct assignment at this level; check if ALL mentions are confined
+        // strictly inside a SINGLE child block!
+        mentioned_directly = true;
+        break;
+    }
+    if !mentioned_directly {
+        return false;
+    }
+
+    // Count how many statements in `stmts` mention `target`; if > 1, it cannot be scoped inside one child!
+    let mut matching_stmts = stmts.iter().filter(|st| {
+        let mut m = HashSet::new();
+        collect_all_mentioned_vars_stmt(st, &mut m);
+        m.contains(&target)
+    });
+    let Some(sole_stmt) = matching_stmts.next() else {
+        return false;
+    };
+    if matching_stmts.next().is_some() {
+        return false;
+    }
+
+    // Descend into the sole statement if `target` is NOT used in its header condition/init/step!
+    match sole_stmt {
+        CStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            if cond.references_var(target) {
+                return false;
+            }
+            let in_then = block_mentions_var(then_body, target);
+            let in_else = block_mentions_var(else_body, target);
+            if in_then && !in_else {
+                is_inline_declarable_in_block(then_body, target)
+            } else if in_else && !in_then {
+                is_inline_declarable_in_block(else_body, target)
+            } else {
+                false
+            }
+        }
+        CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+            if cond.references_var(target) {
+                return false;
+            }
+            is_inline_declarable_in_block(body, target)
+        }
+        CStmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            let mut hdr = HashSet::new();
+            if let Some(i_st) = init {
+                collect_all_mentioned_vars_stmt(i_st, &mut hdr);
+            }
+            let mut cv = Vec::new();
+            cond.collect_vars(&mut cv);
+            hdr.extend(cv);
+            if let Some(s_st) = step {
+                collect_all_mentioned_vars_stmt(s_st, &mut hdr);
+            }
+            if hdr.contains(&target) {
+                return false;
+            }
+            is_inline_declarable_in_block(body, target)
+        }
+        _ => false,
+    }
+}
+
+fn block_mentions_var(stmts: &[CStmt], target: VarId) -> bool {
+    let mut m = HashSet::new();
+    for st in stmts {
+        collect_all_mentioned_vars_stmt(st, &mut m);
+    }
+    m.contains(&target)
+}
+
+fn is_only_used_in_single_for(stmts: &[CStmt], target: VarId) -> bool {
+    let mut for_init_count = 0usize;
+    let mut outside_for_count = 0usize;
+    scan_for_scope(stmts, target, false, &mut for_init_count, &mut outside_for_count);
+    for_init_count == 1 && outside_for_count == 0
+}
+
+fn scan_for_scope(
+    stmts: &[CStmt],
+    target: VarId,
+    inside_matching_for: bool,
+    for_init_count: &mut usize,
+    outside_for_count: &mut usize,
+) {
+    for st in stmts {
+        match st {
+            CStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                let matches_this = matches!(
+                    init.as_deref(),
+                    Some(CStmt::Assign { dst, value }) if *dst == target && !value.references_var(target)
+                );
+                if matches_this {
+                    *for_init_count += 1;
+                    // Inside this for-loop, references to `target` are in-scope!
+                    scan_for_scope(body, target, true, for_init_count, outside_for_count);
+                } else {
+                    if !inside_matching_for {
+                        let mut m = HashSet::new();
+                        if let Some(i_st) = init {
+                            collect_all_mentioned_vars_stmt(i_st, &mut m);
+                        }
+                        let mut cv = Vec::new();
+                        cond.collect_vars(&mut cv);
+                        m.extend(cv);
+                        if let Some(s_st) = step {
+                            collect_all_mentioned_vars_stmt(s_st, &mut m);
+                        }
+                        if m.contains(&target) {
+                            *outside_for_count += 1;
+                        }
+                    }
+                    scan_for_scope(body, target, inside_matching_for, for_init_count, outside_for_count);
+                }
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if !inside_matching_for && cond.references_var(target) {
+                    *outside_for_count += 1;
+                }
+                scan_for_scope(then_body, target, inside_matching_for, for_init_count, outside_for_count);
+                scan_for_scope(else_body, target, inside_matching_for, for_init_count, outside_for_count);
+            }
+            CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+                if !inside_matching_for && cond.references_var(target) {
+                    *outside_for_count += 1;
+                }
+                scan_for_scope(body, target, inside_matching_for, for_init_count, outside_for_count);
+            }
+            CStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                if !inside_matching_for && expr.references_var(target) {
+                    *outside_for_count += 1;
+                }
+                for (_, b) in cases {
+                    scan_for_scope(b, target, inside_matching_for, for_init_count, outside_for_count);
+                }
+                if let Some(d) = default {
+                    scan_for_scope(d, target, inside_matching_for, for_init_count, outside_for_count);
+                }
+            }
+            other => {
+                if !inside_matching_for {
+                    let mut m = HashSet::new();
+                    collect_all_mentioned_vars_stmt(other, &mut m);
+                    if m.contains(&target) {
+                        *outside_for_count += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_all_mentioned_vars_stmt(st: &CStmt, out: &mut HashSet<VarId>) {
+    match st {
+        CStmt::Assign { dst, value } | CStmt::CompoundAssign { dst, value, .. } => {
+            out.insert(*dst);
+            let mut v = Vec::new();
+            value.collect_vars(&mut v);
+            out.extend(v);
+        }
+        CStmt::IncDec { dst, .. } => {
+            out.insert(*dst);
+        }
+        CStmt::Store { addr, value, .. } => {
+            let mut v = Vec::new();
+            addr.collect_vars(&mut v);
+            value.collect_vars(&mut v);
+            out.extend(v);
+        }
+        CStmt::ArrayStore { base, index, value } => {
+            let mut v = Vec::new();
+            base.collect_vars(&mut v);
+            index.collect_vars(&mut v);
+            value.collect_vars(&mut v);
+            out.extend(v);
+        }
+        CStmt::FieldStore { base, value, .. } => {
+            let mut v = Vec::new();
+            base.collect_vars(&mut v);
+            value.collect_vars(&mut v);
+            out.extend(v);
+        }
+        CStmt::ExprStmt(e) | CStmt::Return(Some(e)) => {
+            let mut v = Vec::new();
+            e.collect_vars(&mut v);
+            out.extend(v);
+        }
+        CStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let mut v = Vec::new();
+            cond.collect_vars(&mut v);
+            out.extend(v);
+            for s in then_body {
+                collect_all_mentioned_vars_stmt(s, out);
+            }
+            for s in else_body {
+                collect_all_mentioned_vars_stmt(s, out);
+            }
+        }
+        CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+            let mut v = Vec::new();
+            cond.collect_vars(&mut v);
+            out.extend(v);
+            for s in body {
+                collect_all_mentioned_vars_stmt(s, out);
+            }
+        }
+        CStmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if let Some(i_st) = init {
+                collect_all_mentioned_vars_stmt(i_st, out);
+            }
+            let mut v = Vec::new();
+            cond.collect_vars(&mut v);
+            out.extend(v);
+            if let Some(s_st) = step {
+                collect_all_mentioned_vars_stmt(s_st, out);
+            }
+            for s in body {
+                collect_all_mentioned_vars_stmt(s, out);
+            }
+        }
+        CStmt::Switch {
+            expr,
+            cases,
+            default,
+        } => {
+            let mut v = Vec::new();
+            expr.collect_vars(&mut v);
+            out.extend(v);
+            for (_, b) in cases {
+                for s in b {
+                    collect_all_mentioned_vars_stmt(s, out);
+                }
+            }
+            if let Some(d) = default {
+                for s in d {
+                    collect_all_mentioned_vars_stmt(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
