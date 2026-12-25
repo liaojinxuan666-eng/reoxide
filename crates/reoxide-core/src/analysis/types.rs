@@ -76,12 +76,12 @@ pub fn infer_types(func: &mut IrFunction, known_sigs: &HashMap<String, InferredS
                         {
                             if let Some(sig) = lookup_stdlib_signature(n) {
                                 if sig.ret != CType::Void {
-                                    explicit_ty.insert(*dst, sig.ret);
+                                    refine_explicit_type(&mut explicit_ty, *dst, sig.ret);
                                 }
-                            } else if let Some(sig) = known_sigs.get(n) {
-                                if sig.ret != CType::Void {
-                                    explicit_ty.insert(*dst, sig.ret.clone());
-                                }
+                            } else if let Some(sig) = known_sigs.get(n)
+                                && sig.ret != CType::Void
+                            {
+                                refine_explicit_type(&mut explicit_ty, *dst, sig.ret.clone());
                             }
                         }
                         let expect_f = dst_is_fp_reg || float_vars.contains_key(dst);
@@ -184,27 +184,27 @@ pub fn infer_types(func: &mut IrFunction, known_sigs: &HashMap<String, InferredS
                     } => {
                         if let CallTarget::Direct { name: Some(n), .. } = target {
                             if let Some(sig) = lookup_stdlib_signature(n) {
-                                if let Some((dst, _)) = ret_dst {
-                                    if sig.ret != CType::Void {
-                                        explicit_ty.insert(*dst, sig.ret.clone());
-                                    }
+                                if let Some((dst, _)) = ret_dst
+                                    && sig.ret != CType::Void
+                                {
+                                    refine_explicit_type(&mut explicit_ty, *dst, sig.ret.clone());
                                 }
                                 for (a, pty) in args.iter().zip(sig.params.iter()) {
                                     if let Expr::Var { id, .. } = a {
-                                        explicit_ty.insert(*id, pty.clone());
+                                        refine_explicit_type(&mut explicit_ty, *id, pty.clone());
                                     }
                                 }
                             } else if let Some(sig) = known_sigs.get(n) {
-                                if let Some((dst, _)) = ret_dst {
-                                    if sig.ret != CType::Void {
-                                        explicit_ty.insert(*dst, sig.ret.clone());
-                                    }
+                                if let Some((dst, _)) = ret_dst
+                                    && sig.ret != CType::Void
+                                {
+                                    refine_explicit_type(&mut explicit_ty, *dst, sig.ret.clone());
                                 }
                                 for (a, pty) in args.iter().zip(sig.params.iter()) {
-                                    if let Expr::Var { id, .. } = a {
-                                        if !matches!(pty, CType::Unknown(_)) {
-                                            explicit_ty.entry(*id).or_insert_with(|| pty.clone());
-                                        }
+                                    if let Expr::Var { id, .. } = a
+                                        && !matches!(pty, CType::Unknown(_))
+                                    {
+                                        refine_explicit_type(&mut explicit_ty, *id, pty.clone());
                                     }
                                 }
                             }
@@ -627,15 +627,15 @@ fn collect_expr_type_clues(
                 if let Some(sig) = lookup_stdlib_signature(n) {
                     for (a, pty) in args.iter().zip(sig.params.iter()) {
                         if let Expr::Var { id, .. } = a {
-                            explicit_ty.insert(*id, pty.clone());
+                            refine_explicit_type(explicit_ty, *id, pty.clone());
                         }
                     }
                 } else if let Some(sig) = known_sigs.get(n) {
                     for (a, pty) in args.iter().zip(sig.params.iter()) {
-                        if let Expr::Var { id, .. } = a {
-                            if !matches!(pty, CType::Unknown(_)) {
-                                explicit_ty.entry(*id).or_insert_with(|| pty.clone());
-                            }
+                        if let Expr::Var { id, .. } = a
+                            && !matches!(pty, CType::Unknown(_))
+                        {
+                            refine_explicit_type(explicit_ty, *id, pty.clone());
                         }
                     }
                 }
@@ -767,4 +767,39 @@ fn merge_types(a: CType, b: CType) -> CType {
     } else {
         b
     }
+}
+
+/// Refines an explicit type hint without letting generic `void *` / `const void *` parameters
+/// (e.g. `free`, `memcpy`) downgrade a more specific pointer type (e.g. `char *`, `Node *`).
+fn refine_explicit_type(map: &mut HashMap<VarId, CType>, id: VarId, incoming: CType) {
+    if let Some(existing) = map.get(&id)
+        && let (
+            CType::Ptr {
+                inner: e_in,
+                is_const: e_const,
+            },
+            CType::Ptr {
+                inner: i_in,
+                is_const: i_const,
+            },
+        ) = (existing, &incoming)
+    {
+        let e_is_void = matches!(e_in.as_ref(), CType::Void);
+        let i_is_void = matches!(i_in.as_ref(), CType::Void);
+        let merged_const = *e_const && *i_const;
+        let merged_inner = if !e_is_void && i_is_void {
+            e_in.clone()
+        } else {
+            i_in.clone()
+        };
+        map.insert(
+            id,
+            CType::Ptr {
+                inner: merged_inner,
+                is_const: merged_const,
+            },
+        );
+        return;
+    }
+    map.insert(id, incoming);
 }

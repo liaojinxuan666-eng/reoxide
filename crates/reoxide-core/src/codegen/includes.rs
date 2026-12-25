@@ -344,11 +344,18 @@ fn scan_identifiers(code: &str) -> Vec<Token<'_>> {
 
 /// Infers the set of standard headers required by the given decompiled C source, in canonical order.
 pub fn infer_includes(code: &str) -> Vec<&'static str> {
+    infer_includes_with_defined(code, &HashSet::new())
+}
+
+/// Like [`infer_includes`], plus an extra set of project-defined symbol names (e.g. functions,
+/// structs, and globals declared in a shared header during multi-file `--split` export) so calls
+/// to user functions with library-like names never pull in conflicting system headers.
+pub fn infer_includes_with_defined(code: &str, extra_defined: &HashSet<&str>) -> Vec<&'static str> {
     let tokens = scan_identifiers(code);
 
     // Names declared/defined at file scope by the decompiled code itself (functions, globals,
     // typedefs). These shadow library names and must never pull in a conflicting header.
-    let mut defined: HashSet<&str> = HashSet::new();
+    let mut defined: HashSet<&str> = extra_defined.iter().copied().collect();
     for t in &tokens {
         if t.depth == 0
             && t.paren_depth == 0

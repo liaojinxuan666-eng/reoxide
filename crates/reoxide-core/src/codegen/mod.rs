@@ -71,11 +71,43 @@ pub fn canonical_libc_call(name: &str) -> Option<(&'static str, &'static [usize]
     Some(r)
 }
 
-/// Emits C `static` global variable and `.rodata` constant lookup table definitions.
+/// Emits C `static` global variable and `.rodata` constant lookup table definitions (single-file mode).
 pub fn emit_global_defs(globals: &[GlobalDef]) -> String {
+    emit_global_defs_with_linkage(globals, true)
+}
+
+/// Emits external-linkage global variable and `.rodata` table definitions (for multi-file `globals.c`).
+pub fn emit_global_defs_external(globals: &[GlobalDef]) -> String {
+    emit_global_defs_with_linkage(globals, false)
+}
+
+/// Emits `extern` declarations for global variables and `.rodata` tables (for a shared `.h` header).
+pub fn emit_global_extern_decls(globals: &[GlobalDef]) -> String {
     let mut out = String::new();
     for g in globals {
-        let qual = if g.is_const { "static const " } else { "static " };
+        let qual = if g.is_const { "extern const " } else { "extern " };
+        let ty_s = g.ty.to_c_type();
+        if let Some(len) = g.array_len {
+            out.push_str(&format!("{qual}{ty_s} {}[{len}];\n", g.name));
+        } else {
+            out.push_str(&format!("{qual}{ty_s} {};\n", g.name));
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn emit_global_defs_with_linkage(globals: &[GlobalDef], is_static: bool) -> String {
+    let mut out = String::new();
+    for g in globals {
+        let qual = match (is_static, g.is_const) {
+            (true, true) => "static const ",
+            (true, false) => "static ",
+            (false, true) => "const ",
+            (false, false) => "",
+        };
         let ty_s = g.ty.to_c_type();
         if let Some(len) = g.array_len {
             match &g.init {

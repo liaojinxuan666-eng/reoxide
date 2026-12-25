@@ -74,4 +74,7 @@ reoxide cfg <binary> <func|0xaddr> > graph.dot
 
 # Decompile function(s) to clean, recompilable idiomatic C (auto-inserts #include <...>)
 reoxide decompile <binary> [func|0xaddr] [--all] [--headers] [--no-includes] [-o out.c]
+
+# Split into per-function .c files + shared .h (+ globals.c) in the same directory (or -o <dir>)
+reoxide decompile <binary> --split [-o <dir>]
 ```

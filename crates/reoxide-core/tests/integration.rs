@@ -1086,5 +1086,165 @@ int main(int argc, char **argv) {
     );
 }
 
+#[test]
+fn decompile_split_multi_file_roundtrip() {
+    let src = r#"
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Node {
+    int val;
+    struct Node *next;
+} Node;
+
+static int g_counter = 10;
+static const int g_lut[4] = {10, 25, 40, 55};
+
+int is_odd(int n);
+
+int is_even(int n) {
+    if (n == 0) return 1;
+    return is_odd(n - 1);
+}
+
+int is_odd(int n) {
+    if (n == 0) return 0;
+    return is_even(n - 1);
+}
+
+void add_from_lut(int idx) {
+    g_counter += g_lut[idx];
+}
+
+int get_counter(void) {
+    return g_counter;
+}
+
+int list_sum(const Node *head) {
+    int sum = 0;
+    while (head != NULL) {
+        sum += head->val;
+        head = head->next;
+    }
+    return sum;
+}
+
+double hyp(double a, double b) {
+    return sqrt(a * a + b * b);
+}
+
+// Intentionally shadows POSIX <unistd.h> `dup` to verify split files don't pull in <unistd.h>.
+char *dup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+
+int main(void) {
+    add_from_lut(1);
+    add_from_lut(3);
+    char *copy = dup("SplitOK");
+    printf("cnt=%d ev=%d hyp=%.2f s=%s len=%zu\n",
+           get_counter(), is_even(6), hyp(3.0, 4.0), copy, strlen(copy));
+    free(copy);
+    return 0;
+}
+"#;
+    let src_path = temp_path("split_demo.c");
+    let bin_path = temp_path("split_demo_bin");
+    let out_dir = temp_path("split_demo_out");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::write(&src_path, src).unwrap();
+
+    let cc = Command::new("gcc")
+        .args(["-O0", src_path.to_str().unwrap(), "-lm", "-o", bin_path.to_str().unwrap()])
+        .status()
+        .expect("gcc must be available");
+    assert!(cc.success(), "gcc failed compiling split_demo");
+
+    let engine = Engine::from_file(&bin_path).unwrap();
+    let split = engine
+        .decompile_split("split_demo", false, &EmitOptions::default())
+        .unwrap();
+    assert_eq!(split.header_name.as_deref(), Some("split_demo.h"));
+    assert!(split.warnings.is_empty(), "unexpected warnings: {:?}", split.warnings);
+
+    let written = split.write_to_dir(&out_dir).unwrap();
+    let filenames: Vec<&str> = split.files.iter().map(|f| f.filename.as_str()).collect();
+    for expected in [
+        "split_demo.h",
+        "globals.c",
+        "main.c",
+        "add_from_lut.c",
+        "get_counter.c",
+        "list_sum.c",
+        "hyp.c",
+        "dup.c",
+        "is_even.c",
+        "is_odd.c",
+    ] {
+        assert!(
+            filenames.contains(&expected),
+            "missing `{expected}` in generated files: {filenames:?}"
+        );
+    }
+
+    let header = std::fs::read_to_string(out_dir.join("split_demo.h")).unwrap();
+    assert!(header.contains("#ifndef REOXIDE_SPLIT_DEMO_H\n"), "{header}");
+    assert!(header.contains("typedef struct Node"), "{header}");
+    assert!(header.contains("extern int g_counter;"), "{header}");
+    assert!(header.contains("extern const int g_lut[4];"), "{header}");
+    assert!(header.contains("void add_from_lut(int"), "{header}");
+    assert!(header.contains("int is_odd(int n);"), "{header}");
+
+    let globals_c = std::fs::read_to_string(out_dir.join("globals.c")).unwrap();
+    assert!(globals_c.contains("#include \"split_demo.h\""), "{globals_c}");
+    assert!(globals_c.contains("int g_counter = 10;"), "{globals_c}");
+    assert!(!globals_c.contains("static int g_counter"), "globals.c must use external linkage:\n{globals_c}");
+
+    let main_c = std::fs::read_to_string(out_dir.join("main.c")).unwrap();
+    assert!(main_c.contains("#include \"split_demo.h\""), "{main_c}");
+    assert!(main_c.contains("#include <stdio.h>"), "{main_c}");
+    assert!(!main_c.contains("<unistd.h>"), "user `dup()` must not trigger <unistd.h>:\n{main_c}");
+
+    let hyp_c = std::fs::read_to_string(out_dir.join("hyp.c")).unwrap();
+    assert!(hyp_c.contains("#include \"split_demo.h\""), "{hyp_c}");
+    assert!(hyp_c.contains("#include <math.h>"), "{hyp_c}");
+    assert!(!hyp_c.contains("<stdio.h>"), "{hyp_c}");
+
+    // Compile and link ALL generated `.c` files directly with -std=c11 -Wall -Wextra -Werror!
+    let c_files: Vec<String> = written
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("c"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let rebuilt_bin = temp_path("split_demo_rebuilt");
+    let link = Command::new("gcc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .args(&c_files)
+        .args(["-lm", "-o", rebuilt_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "split multi-file C failed compile/link:\n{}\nfiles={:?}",
+        String::from_utf8_lossy(&link.stderr),
+        c_files
+    );
+
+    let orig_out = Command::new(&bin_path).output().unwrap();
+    let rebuilt_out = Command::new(&rebuilt_bin).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&orig_out.stdout),
+        String::from_utf8_lossy(&rebuilt_out.stdout),
+        "multi-file split binary output must match original binary!"
+    );
+}
+
+
 
 

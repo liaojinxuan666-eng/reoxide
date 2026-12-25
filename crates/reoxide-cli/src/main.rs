@@ -1,8 +1,9 @@
 use reoxide_core::arch::disassemble_range;
 use reoxide_core::cfg::format_cfg_dot;
 use reoxide_core::codegen::EmitOptions;
-use reoxide_core::Engine;
+use reoxide_core::{sanitize_file_stem, Engine};
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn print_usage() {
@@ -24,6 +25,8 @@ COMMANDS:
     decompile <binary> [func|0xaddr]       Decompile function(s) into clean idiomatic C code
               [--all] [--headers]          (auto-inserts the required #include <...> lines)
               [--no-includes] [-o out.c]
+              [--split [-o dir]]           Split into per-function .c files + shared .h (+ globals.c)
+                                           in the binary's directory (or custom dir via -o)
 "
     );
 }
@@ -163,6 +166,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "decompile" => {
             let mut show_all = false;
+            let mut split = false;
             let mut opts = EmitOptions::default();
             let mut output: Option<&str> = None;
             let mut target: Option<&str> = None;
@@ -170,12 +174,13 @@ fn run(args: &[String]) -> Result<(), String> {
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--all" => show_all = true,
+                    "--split" => split = true,
                     "--headers" => opts.include_header_comment = true,
                     "--no-includes" => opts.emit_includes = false,
                     "-o" | "--output" => {
                         output = Some(
                             it.next()
-                                .ok_or_else(|| format!("missing file path after `{a}`"))?,
+                                .ok_or_else(|| format!("missing path after `{a}`"))?,
                         );
                     }
                     s if s.starts_with('-') => {
@@ -184,21 +189,72 @@ fn run(args: &[String]) -> Result<(), String> {
                     s => target = Some(s),
                 }
             }
-            let code = if let Some(t) = target {
-                let span = engine.find_function(t).map_err(|e| e.to_string())?;
-                let sigs = engine.compute_internal_signatures();
-                engine
-                    .decompile_function(&span, &sigs, &opts)
-                    .map_err(|e| e.to_string())?
+            if split {
+                let bin_path = Path::new(path);
+                let out_dir = match output {
+                    Some(dir) => PathBuf::from(dir),
+                    None => match bin_path.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                        _ => PathBuf::from("."),
+                    },
+                };
+                if let Some(t) = target {
+                    let span = engine.find_function(t).map_err(|e| e.to_string())?;
+                    let sigs = engine.compute_internal_signatures();
+                    let code = engine
+                        .decompile_function(&span, &sigs, &opts)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::create_dir_all(&out_dir).map_err(|e| {
+                        format!("failed to create directory `{}`: {e}", out_dir.display())
+                    })?;
+                    let fname = format!("{}.c", sanitize_file_stem(&span.name, "func"));
+                    let dest = out_dir.join(fname);
+                    std::fs::write(&dest, &code)
+                        .map_err(|e| format!("failed to write `{}`: {e}", dest.display()))?;
+                    eprintln!("Wrote 1 file to {}:\n  {}", out_dir.display(), dest.display());
+                } else {
+                    let stem = bin_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("reoxide_common");
+                    let split_out = engine
+                        .decompile_split(stem, show_all, &opts)
+                        .map_err(|e| e.to_string())?;
+                    let written = split_out.write_to_dir(&out_dir).map_err(|e| {
+                        format!(
+                            "failed to write split files to `{}`: {e}",
+                            out_dir.display()
+                        )
+                    })?;
+                    for w in &split_out.warnings {
+                        eprintln!("warning: {w}");
+                    }
+                    eprintln!(
+                        "Wrote {} file(s) to {}:",
+                        written.len(),
+                        out_dir.display()
+                    );
+                    for p in &written {
+                        eprintln!("  {}", p.display());
+                    }
+                }
             } else {
-                engine
-                    .decompile_all(show_all, &opts)
-                    .map_err(|e| e.to_string())?
-            };
-            match output {
-                Some(file) => std::fs::write(file, &code)
-                    .map_err(|e| format!("failed to write `{file}`: {e}"))?,
-                None => print!("{code}"),
+                let code = if let Some(t) = target {
+                    let span = engine.find_function(t).map_err(|e| e.to_string())?;
+                    let sigs = engine.compute_internal_signatures();
+                    engine
+                        .decompile_function(&span, &sigs, &opts)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    engine
+                        .decompile_all(show_all, &opts)
+                        .map_err(|e| e.to_string())?
+                };
+                match output {
+                    Some(file) => std::fs::write(file, &code)
+                        .map_err(|e| format!("failed to write `{file}`: {e}"))?,
+                    None => print!("{code}"),
+                }
             }
         }
         other => {
