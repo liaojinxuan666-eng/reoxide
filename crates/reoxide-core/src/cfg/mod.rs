@@ -97,16 +97,11 @@ pub fn build_ir_from_insns(
     for (idx, insn) in insns.iter().enumerate() {
         if idx > 0 && leaders.contains(&insn.addr) && cur_addr != insn.addr {
             // Previous block fell through to this leader.
-            if !func.blocks.contains_key(&cur_addr) {
-                func.blocks.insert(
-                    cur_addr,
-                    IrBlock {
-                        addr: cur_addr,
-                        stmts: std::mem::take(&mut cur_stmts),
-                        term: Terminator::Jump(insn.addr),
-                    },
-                );
-            }
+            func.blocks.entry(cur_addr).or_insert_with(|| IrBlock {
+                addr: cur_addr,
+                stmts: std::mem::take(&mut cur_stmts),
+                term: Terminator::Jump(insn.addr),
+            });
             cur_addr = insn.addr;
         }
 

@@ -22,7 +22,8 @@ COMMANDS:
     ir        <binary> <func|0xaddr>       Print optimized Medium-Level IR for a function
     cfg       <binary> <func|0xaddr>       Export Control Flow Graph in Graphviz DOT format
     decompile <binary> [func|0xaddr]       Decompile function(s) into clean idiomatic C code
-              [--all] [--headers]
+              [--all] [--headers]          (auto-inserts the required #include <...> lines)
+              [--no-includes] [-o out.c]
 "
     );
 }
@@ -69,8 +70,8 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "sections" => {
             println!(
-                "{:<4} {:<24} {:<14} {:<10} {:<10} {}",
-                "IDX", "NAME", "VADDR", "SIZE", "OFFSET", "PERMS"
+                "{:<4} {:<24} {:<14} {:<10} {:<10} PERMS",
+                "IDX", "NAME", "VADDR", "SIZE", "OFFSET"
             );
             for s in &img.sections {
                 if s.name.is_empty() && s.size == 0 {
@@ -91,7 +92,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "symbols" => {
             let show_all = rest.iter().any(|a| a == "--all");
             if show_all {
-                println!("{:<14} {:<10} {:<10} {}", "ADDR", "SIZE", "KIND", "NAME");
+                println!("{:<14} {:<10} {:<10} NAME", "ADDR", "SIZE", "KIND");
                 for sym in &img.symbols {
                     println!(
                         "{:#012x}   {:#08x}   {:<10} {}",
@@ -102,7 +103,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     );
                 }
             } else {
-                println!("{:<14} {:<10} {}", "ADDR", "SIZE", "FUNCTION");
+                println!("{:<14} {:<10} FUNCTION", "ADDR", "SIZE");
                 for f in img.functions(false) {
                     println!("{:#012x}   {:#08x}   {}", f.addr, f.size, f.name);
                 }
@@ -110,10 +111,10 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "strings" => {
             let mut min_len = 4usize;
-            if let Some(pos) = rest.iter().position(|a| a == "--min-len") {
-                if let Some(v) = rest.get(pos + 1) {
-                    min_len = v.parse().unwrap_or(4);
-                }
+            if let Some(pos) = rest.iter().position(|a| a == "--min-len")
+                && let Some(v) = rest.get(pos + 1)
+            {
+                min_len = v.parse().unwrap_or(4);
             }
             for (addr, text) in img.extract_strings(min_len) {
                 println!("{addr:#010x}: {text:?}");
@@ -161,26 +162,43 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", format_cfg_dot(&ir));
         }
         "decompile" => {
-            let show_all = rest.iter().any(|a| a == "--all");
-            let headers = rest.iter().any(|a| a == "--headers");
-            let opts = EmitOptions {
-                include_header_comment: headers,
-                emit_structs: true,
-                emit_globals: true,
-            };
-            let target = rest.iter().find(|a| !a.starts_with("--"));
-            if let Some(t) = target {
+            let mut show_all = false;
+            let mut opts = EmitOptions::default();
+            let mut output: Option<&str> = None;
+            let mut target: Option<&str> = None;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--all" => show_all = true,
+                    "--headers" => opts.include_header_comment = true,
+                    "--no-includes" => opts.emit_includes = false,
+                    "-o" | "--output" => {
+                        output = Some(
+                            it.next()
+                                .ok_or_else(|| format!("missing file path after `{a}`"))?,
+                        );
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("unknown option `{s}` for `decompile`"));
+                    }
+                    s => target = Some(s),
+                }
+            }
+            let code = if let Some(t) = target {
                 let span = engine.find_function(t).map_err(|e| e.to_string())?;
                 let sigs = engine.compute_internal_signatures();
-                let code = engine
+                engine
                     .decompile_function(&span, &sigs, &opts)
-                    .map_err(|e| e.to_string())?;
-                print!("{code}");
+                    .map_err(|e| e.to_string())?
             } else {
-                let code = engine
+                engine
                     .decompile_all(show_all, &opts)
-                    .map_err(|e| e.to_string())?;
-                print!("{code}");
+                    .map_err(|e| e.to_string())?
+            };
+            match output {
+                Some(file) => std::fs::write(file, &code)
+                    .map_err(|e| format!("failed to write `{file}`: {e}"))?,
+                None => print!("{code}"),
             }
         }
         other => {

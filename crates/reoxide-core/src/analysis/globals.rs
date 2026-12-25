@@ -571,7 +571,7 @@ fn is_recoverable_data_section(sec: &Section) -> bool {
         return false;
     }
     let n = sec.name.as_str();
-    if n.contains(".got")
+    !(n.contains(".got")
         || n.contains(".plt")
         || n.contains(".dynamic")
         || n.contains(".eh_frame")
@@ -579,11 +579,7 @@ fn is_recoverable_data_section(sec: &Section) -> bool {
         || n.contains(".init_array")
         || n.contains(".fini_array")
         || n.contains("__la_symbol_ptr")
-        || n.contains("__nl_symbol_ptr")
-    {
-        return false;
-    }
-    true
+        || n.contains("__nl_symbol_ptr"))
 }
 
 fn index_bound_hint(index: &Expr, idx_bounds: &HashMap<crate::ir::VarId, usize>) -> Option<usize> {

@@ -41,6 +41,10 @@ impl DecodedInsn {
         self.bytes.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
     pub fn next_addr(&self) -> u64 {
         self.addr + self.bytes.len() as u64
     }
@@ -67,7 +71,7 @@ pub fn disassemble_range(
 ) -> Result<Vec<DecodedInsn>> {
     let bytes = image
         .read_bytes(start_addr, size as usize)
-        .ok_or_else(|| crate::error::Error::OutOfBounds {
+        .ok_or(crate::error::Error::OutOfBounds {
             offset: start_addr as usize,
             len: size as usize,
         })?;

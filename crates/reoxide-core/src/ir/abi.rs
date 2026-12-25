@@ -172,7 +172,13 @@ pub struct FuncSignature {
 
 /// Known C standard library function signatures for accurate call argument recovery and type propagation.
 pub fn lookup_stdlib_signature(name: &str) -> Option<FuncSignature> {
-    let clean = name.strip_prefix("__isoc99_").unwrap_or(name);
+    let clean = name
+        .strip_prefix("__isoc99_")
+        .or_else(|| name.strip_prefix("__isoc23_"))
+        .unwrap_or(name);
+    if let Some(sig) = lookup_extended_signature(clean) {
+        return Some(sig);
+    }
     let clean = clean.strip_prefix('_').unwrap_or(clean);
     match clean {
         "printf" => Some(FuncSignature {
@@ -307,6 +313,147 @@ pub fn lookup_stdlib_signature(name: &str) -> Option<FuncSignature> {
         }),
         _ => None,
     }
+}
+
+/// Index of the format-string argument for printf/scanf-style variadic functions.
+pub fn format_arg_index(sig_name: &str) -> usize {
+    match sig_name {
+        "printf" | "scanf" | "vprintf" => 0,
+        "fprintf" | "sprintf" | "fscanf" | "sscanf" | "dprintf" | "__printf_chk" => 1,
+        "snprintf" | "__fprintf_chk" | "__dprintf_chk" => 2,
+        "__sprintf_chk" => 3,
+        "__snprintf_chk" => 4,
+        _ => 0,
+    }
+}
+
+/// `true` for scanf-family functions whose variadic arguments are always pointers.
+pub fn is_scanf_family(sig_name: &str) -> bool {
+    matches!(sig_name, "scanf" | "fscanf" | "sscanf")
+}
+
+fn sig(name: &'static str, params: Vec<CType>, ret: CType, variadic: bool) -> FuncSignature {
+    FuncSignature {
+        name,
+        params,
+        ret,
+        variadic,
+    }
+}
+
+/// Additional libc signatures: glibc `_FORTIFY_SOURCE` entry points, scanf family, `<ctype.h>`,
+/// `<math.h>` and further `<stdio.h>`/`<string.h>`/`<stdlib.h>` routines.
+fn lookup_extended_signature(name: &str) -> Option<FuncSignature> {
+    let vptr = || CType::ptr(CType::Void, false);
+    let cvptr = || CType::ptr(CType::Void, true);
+    let s = match name {
+        // Fortified variants (the flag / object-size arguments are dropped again at emission).
+        "__printf_chk" => sig("__printf_chk", vec![CType::i32(), CType::char_ptr(true)], CType::i32(), true),
+        "__fprintf_chk" => sig(
+            "__fprintf_chk",
+            vec![vptr(), CType::i32(), CType::char_ptr(true)],
+            CType::i32(),
+            true,
+        ),
+        "__dprintf_chk" => sig(
+            "__dprintf_chk",
+            vec![CType::i32(), CType::i32(), CType::char_ptr(true)],
+            CType::i32(),
+            true,
+        ),
+        "__sprintf_chk" => sig(
+            "__sprintf_chk",
+            vec![CType::char_ptr(false), CType::i32(), CType::u64(), CType::char_ptr(true)],
+            CType::i32(),
+            true,
+        ),
+        "__snprintf_chk" => sig(
+            "__snprintf_chk",
+            vec![
+                CType::char_ptr(false),
+                CType::u64(),
+                CType::i32(),
+                CType::u64(),
+                CType::char_ptr(true),
+            ],
+            CType::i32(),
+            true,
+        ),
+        "__memcpy_chk" | "__memmove_chk" | "__mempcpy_chk" => sig(
+            "__memcpy_chk",
+            vec![vptr(), cvptr(), CType::u64(), CType::u64()],
+            vptr(),
+            false,
+        ),
+        "__memset_chk" => sig(
+            "__memset_chk",
+            vec![vptr(), CType::i32(), CType::u64(), CType::u64()],
+            vptr(),
+            false,
+        ),
+        "__strcpy_chk" | "__stpcpy_chk" | "__strcat_chk" => sig(
+            "__strcpy_chk",
+            vec![CType::char_ptr(false), CType::char_ptr(true), CType::u64()],
+            CType::char_ptr(false),
+            false,
+        ),
+        "__strncpy_chk" | "__stpncpy_chk" | "__strncat_chk" => sig(
+            "__strncpy_chk",
+            vec![CType::char_ptr(false), CType::char_ptr(true), CType::u64(), CType::u64()],
+            CType::char_ptr(false),
+            false,
+        ),
+
+        // scanf family
+        "scanf" => sig("scanf", vec![CType::char_ptr(true)], CType::i32(), true),
+        "fscanf" => sig("fscanf", vec![vptr(), CType::char_ptr(true)], CType::i32(), true),
+        "sscanf" => sig("sscanf", vec![CType::char_ptr(true), CType::char_ptr(true)], CType::i32(), true),
+
+        // <stdio.h>
+        "fputs" => sig("fputs", vec![CType::char_ptr(true), vptr()], CType::i32(), false),
+        "fputc" | "putc" => sig("fputc", vec![CType::i32(), vptr()], CType::i32(), false),
+        "getchar" => sig("getchar", vec![], CType::i32(), false),
+        "fgets" => sig("fgets", vec![CType::char_ptr(false), CType::i32(), vptr()], CType::char_ptr(false), false),
+        "fopen" => sig("fopen", vec![CType::char_ptr(true), CType::char_ptr(true)], vptr(), false),
+        "fclose" | "fflush" => sig("fclose", vec![vptr()], CType::i32(), false),
+        "perror" => sig("perror", vec![CType::char_ptr(true)], CType::Void, false),
+
+        // <string.h> / <stdlib.h>
+        "memcmp" => sig("memcmp", vec![cvptr(), cvptr(), CType::u64()], CType::i32(), false),
+        "strcat" => sig("strcat", vec![CType::char_ptr(false), CType::char_ptr(true)], CType::char_ptr(false), false),
+        "strchr" | "strrchr" => sig("strchr", vec![CType::char_ptr(true), CType::i32()], CType::char_ptr(false), false),
+        "strstr" => sig("strstr", vec![CType::char_ptr(true), CType::char_ptr(true)], CType::char_ptr(false), false),
+        "strdup" => sig("strdup", vec![CType::char_ptr(true)], CType::char_ptr(false), false),
+        "atol" => sig("atol", vec![CType::char_ptr(true)], CType::i64(), false),
+        "atof" => sig("atof", vec![CType::char_ptr(true)], CType::f64(), false),
+        "strtol" => sig("strtol", vec![CType::char_ptr(true), vptr(), CType::i32()], CType::i64(), false),
+        "strtod" => sig("strtod", vec![CType::char_ptr(true), vptr()], CType::f64(), false),
+        "rand" => sig("rand", vec![], CType::i32(), false),
+        "srand" => sig("srand", vec![CType::u32()], CType::Void, false),
+        "abort" => sig("abort", vec![], CType::Void, false),
+
+        // <ctype.h>
+        "isalnum" | "isalpha" | "isdigit" | "islower" | "isupper" | "isspace" | "isxdigit"
+        | "ispunct" | "isprint" | "toupper" | "tolower" => {
+            sig("toupper", vec![CType::i32()], CType::i32(), false)
+        }
+
+        // <math.h> (double)
+        "sqrt" | "sin" | "cos" | "tan" | "exp" | "log" | "log2" | "log10" | "fabs" | "floor"
+        | "ceil" | "round" | "trunc" | "cbrt" | "asin" | "acos" | "atan" | "sinh" | "cosh"
+        | "tanh" => sig("sqrt", vec![CType::f64()], CType::f64(), false),
+        "pow" | "atan2" | "fmod" | "hypot" | "fmin" | "fmax" => {
+            sig("pow", vec![CType::f64(), CType::f64()], CType::f64(), false)
+        }
+        // <math.h> (float)
+        "sqrtf" | "sinf" | "cosf" | "tanf" | "expf" | "logf" | "fabsf" | "floorf" | "ceilf"
+        | "roundf" | "truncf" => sig("sqrtf", vec![CType::f32()], CType::f32(), false),
+        "powf" | "atan2f" | "fmodf" | "hypotf" | "fminf" | "fmaxf" => {
+            sig("powf", vec![CType::f32(), CType::f32()], CType::f32(), false)
+        }
+        _ => return None,
+    };
+    Some(s)
 }
 
 /// Parses format specifiers in a printf-family format string, returning `true` for

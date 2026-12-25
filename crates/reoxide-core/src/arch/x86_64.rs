@@ -232,16 +232,134 @@ impl<'a> Cursor<'a> {
 }
 
 pub fn disassemble(image: &BinaryImage, base_addr: u64, code: &[u8]) -> Result<Vec<DecodedInsn>> {
-    let mut out = Vec::new();
+    let mut out: Vec<DecodedInsn> = Vec::new();
     let mut off = 0usize;
     while off < code.len() {
         let addr = base_addr + off as u64;
-        let insn = decode_one(image, addr, &code[off..]);
+        let mut insn = decode_one(image, addr, &code[off..]);
         let step = insn.bytes.len().max(1);
+        if insn.ir.is_empty()
+            && matches!(
+                insn.mnemonic.as_str(),
+                "andpd" | "andps" | "xorpd" | "xorps" | "pxor"
+            )
+            && let Some(prev) = out.last_mut()
+        {
+            try_fold_xmm_mask_op(image, prev, &mut insn);
+        }
         out.push(insn);
         off += step;
     }
     Ok(out)
+}
+
+/// Folds GCC `-O0` two-instruction SSE2 `fabs`/`-x` sequences:
+/// `movq/movsd xmmS, [rip + mask]; andpd/xorpd xmmD, xmmS` -> `fabs(xmmD)` / `-xmmD`.
+fn try_fold_xmm_mask_op(image: &BinaryImage, prev: &mut DecodedInsn, cur: &mut DecodedInsn) {
+    let Some((dst_txt, src_txt)) = cur.operands.split_once(", ") else {
+        return;
+    };
+    let (Some(dst_id), Some(src_id)) = (
+        dst_txt.strip_prefix("xmm").and_then(|s| s.parse::<u16>().ok()),
+        src_txt.strip_prefix("xmm").and_then(|s| s.parse::<u16>().ok()),
+    ) else {
+        return;
+    };
+    if dst_id == src_id {
+        return;
+    }
+    let xmm_src = VarId::Reg(X86_XMM0 + src_id);
+    let xmm_dst = VarId::Reg(X86_XMM0 + dst_id);
+    let Some(IrStmt::Assign { dst, value, .. }) = prev.ir.first() else {
+        return;
+    };
+    if *dst != xmm_src {
+        return;
+    }
+
+    let is_double = matches!(cur.mnemonic.as_str(), "andpd" | "xorpd" | "pxor");
+    let fbits = if is_double { 64u8 } else { 32u8 };
+    let mask_bits: Option<u64> = match value {
+        Expr::FloatLit { value: fv, bits } => {
+            if *bits <= 32 {
+                Some((*fv as f32).to_bits() as u64)
+            } else {
+                Some(fv.to_bits())
+            }
+        }
+        Expr::Load { addr, .. } => match addr.as_ref() {
+            Expr::IntLit { value: va, .. } => {
+                if is_double {
+                    image.read_u64(*va as u64)
+                } else {
+                    image.read_u32(*va as u64).map(u64::from)
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(bits) = mask_bits else {
+        return;
+    };
+
+    match cur.mnemonic.as_str() {
+        "andpd" if bits == 0x7FFF_FFFF_FFFF_FFFF => {
+            prev.ir.clear();
+            cur.ir.push(IrStmt::Assign {
+                dst: xmm_dst,
+                bits: 64,
+                value: Expr::Call {
+                    target: CallTarget::Direct {
+                        addr: 0,
+                        name: Some("fabs".into()),
+                    },
+                    args: vec![Expr::var(xmm_dst, 64)],
+                    ret_bits: 64,
+                },
+            });
+        }
+        "andps" if bits as u32 == 0x7FFF_FFFF => {
+            prev.ir.clear();
+            cur.ir.push(IrStmt::Assign {
+                dst: xmm_dst,
+                bits: 32,
+                value: Expr::Call {
+                    target: CallTarget::Direct {
+                        addr: 0,
+                        name: Some("fabsf".into()),
+                    },
+                    args: vec![Expr::var(xmm_dst, 32)],
+                    ret_bits: 32,
+                },
+            });
+        }
+        "xorpd" | "pxor" if bits == 0x8000_0000_0000_0000 => {
+            prev.ir.clear();
+            cur.ir.push(IrStmt::Assign {
+                dst: xmm_dst,
+                bits: fbits,
+                value: Expr::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(Expr::var(xmm_dst, fbits)),
+                    bits: fbits,
+                },
+            });
+        }
+        "xorps" if bits as u32 == 0x8000_0000 => {
+            prev.ir.clear();
+            cur.ir.push(IrStmt::Assign {
+                dst: xmm_dst,
+                bits: 32,
+                value: Expr::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(Expr::var(xmm_dst, 32)),
+                    bits: 32,
+                },
+            });
+        }
+        _ => {}
+    }
 }
 
 fn decode_modrm(
@@ -367,7 +485,7 @@ fn decode_modrm(
             }
         }
 
-        let addr_expr = sym_expr.unwrap_or_else(|| Expr::IntLit {
+        let addr_expr = sym_expr.unwrap_or(Expr::IntLit {
             value: target as i64,
             bits: 64,
         });
@@ -773,7 +891,59 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
                     }
                 }
             }
-            // XORPS/XORPD/PXOR (0x57, 0xEF): zeroing idiom `pxor xmm0, xmm0` -> `0.0`!
+            // ANDPS/ANDPD (0x54): recognize sign-bit clear mask as `fabs` / `fabsf`.
+            0x54 => {
+                if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, 64, addr, 0, image) {
+                    let xmm_dst = X86_XMM0 + reg;
+                    let fbits = if pfx.op_size_16 { 64 } else { 32 };
+                    let mnem = if pfx.op_size_16 { "andpd" } else { "andps" };
+                    let (rm_txt, ir) = match &rm {
+                        RmOperand::Reg { id, .. } => (format!("xmm{id}"), vec![]),
+                        RmOperand::Mem {
+                            text, rip_target, ..
+                        } => {
+                            let is_abs_mask = rip_target.is_some_and(|va| {
+                                if fbits == 64 {
+                                    image.read_u64(va) == Some(0x7FFF_FFFF_FFFF_FFFF)
+                                } else {
+                                    image.read_u32(va) == Some(0x7FFF_FFFF)
+                                }
+                            });
+                            let ir = if is_abs_mask {
+                                vec![IrStmt::Assign {
+                                    dst: VarId::Reg(xmm_dst),
+                                    bits: fbits,
+                                    value: Expr::Call {
+                                        target: CallTarget::Direct {
+                                            addr: 0,
+                                            name: Some(if fbits == 64 {
+                                                "fabs".into()
+                                            } else {
+                                                "fabsf".into()
+                                            }),
+                                        },
+                                        args: vec![Expr::var(VarId::Reg(xmm_dst), fbits)],
+                                        ret_bits: fbits,
+                                    },
+                                }]
+                            } else {
+                                vec![]
+                            };
+                            (text.clone(), ir)
+                        }
+                    };
+                    return make(
+                        &cur,
+                        mnem,
+                        format!("xmm{reg}, {rm_txt}"),
+                        FlowKind::Fallthrough,
+                        ir,
+                        false,
+                    );
+                }
+            }
+            // XORPS/XORPD/PXOR (0x57, 0xEF): zeroing idiom `pxor xmm0, xmm0` -> `0.0`,
+            // and sign-bit mask xor -> unary negation `-x`!
             0x57 | 0xEF => {
                 if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, 64, addr, 0, image) {
                     let xmm_dst = X86_XMM0 + reg;
@@ -794,7 +964,37 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
                             }],
                         ),
                         RmOperand::Reg { id, .. } => (format!("xmm{id}"), vec![]),
-                        RmOperand::Mem { text, .. } => (text.clone(), vec![]),
+                        RmOperand::Mem {
+                            text, rip_target, ..
+                        } => {
+                            let neg_bits = rip_target.and_then(|va| {
+                                if pfx.op_size_16 && image.read_u64(va) == Some(0x8000_0000_0000_0000)
+                                {
+                                    Some(64u8)
+                                } else if op2 == 0x57
+                                    && !pfx.op_size_16
+                                    && image.read_u32(va) == Some(0x8000_0000)
+                                {
+                                    Some(32u8)
+                                } else {
+                                    None
+                                }
+                            });
+                            let ir = if let Some(fbits) = neg_bits {
+                                vec![IrStmt::Assign {
+                                    dst: VarId::Reg(xmm_dst),
+                                    bits: fbits,
+                                    value: Expr::Unary {
+                                        op: UnOp::Neg,
+                                        expr: Box::new(Expr::var(VarId::Reg(xmm_dst), fbits)),
+                                        bits: fbits,
+                                    },
+                                }]
+                            } else {
+                                vec![]
+                            };
+                            (text.clone(), ir)
+                        }
                     };
                     return make(
                         &cur,
@@ -802,6 +1002,81 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
                         format!("xmm{reg}, {rm_txt}"),
                         FlowKind::Fallthrough,
                         ir,
+                        false,
+                    );
+                }
+            }
+            // Scalar float/double SQRT (0x51): SQRTSD / SQRTSS -> `sqrt` / `sqrtf`
+            0x51 if pfx.rep_f2 || pfx.rep_f3 => {
+                let fbits = if pfx.rep_f3 { 32 } else { 64 };
+                if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, fbits, addr, 0, image) {
+                    let xmm_dst = X86_XMM0 + reg;
+                    let mnem = if fbits == 32 { "sqrtss" } else { "sqrtsd" };
+                    let src = read_xmm_operand(&rm, fbits, image);
+                    let rm_txt = match &rm {
+                        RmOperand::Reg { id, .. } => format!("xmm{id}"),
+                        RmOperand::Mem { text, .. } => text.clone(),
+                    };
+                    let val = Expr::Call {
+                        target: CallTarget::Direct {
+                            addr: 0,
+                            name: Some(if fbits == 64 {
+                                "sqrt".into()
+                            } else {
+                                "sqrtf".into()
+                            }),
+                        },
+                        args: vec![src],
+                        ret_bits: fbits,
+                    };
+                    return make(
+                        &cur,
+                        mnem,
+                        format!("xmm{reg}, {rm_txt}"),
+                        FlowKind::Fallthrough,
+                        vec![IrStmt::Assign {
+                            dst: VarId::Reg(xmm_dst),
+                            bits: fbits,
+                            value: val,
+                        }],
+                        false,
+                    );
+                }
+            }
+            // Scalar float/double MIN (0x5D) / MAX (0x5F) -> `fmin`/`fminf`/`fmax`/`fmaxf`
+            0x5D | 0x5F if pfx.rep_f2 || pfx.rep_f3 => {
+                let fbits = if pfx.rep_f3 { 32 } else { 64 };
+                if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, fbits, addr, 0, image) {
+                    let xmm_dst = X86_XMM0 + reg;
+                    let (base_m, fn_name) = match (op2, fbits) {
+                        (0x5D, 64) => ("minsd", "fmin"),
+                        (0x5D, _) => ("minss", "fminf"),
+                        (0x5F, 64) => ("maxsd", "fmax"),
+                        _ => ("maxss", "fmaxf"),
+                    };
+                    let rhs = read_xmm_operand(&rm, fbits, image);
+                    let rm_txt = match &rm {
+                        RmOperand::Reg { id, .. } => format!("xmm{id}"),
+                        RmOperand::Mem { text, .. } => text.clone(),
+                    };
+                    let val = Expr::Call {
+                        target: CallTarget::Direct {
+                            addr: 0,
+                            name: Some(fn_name.into()),
+                        },
+                        args: vec![Expr::var(VarId::Reg(xmm_dst), fbits), rhs],
+                        ret_bits: fbits,
+                    };
+                    return make(
+                        &cur,
+                        base_m,
+                        format!("xmm{reg}, {rm_txt}"),
+                        FlowKind::Fallthrough,
+                        vec![IrStmt::Assign {
+                            dst: VarId::Reg(xmm_dst),
+                            bits: fbits,
+                            value: val,
+                        }],
                         false,
                     );
                 }

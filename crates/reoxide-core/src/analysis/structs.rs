@@ -4,6 +4,9 @@ use crate::ir::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+type StructFieldMap = BTreeMap<i64, (String, CType)>;
+type StructLayoutMap = HashMap<VarId, (String, StructFieldMap)>;
+
 #[derive(Debug, Clone)]
 struct FieldAccessHint {
     bits: u8,
@@ -175,8 +178,7 @@ pub fn recover_structs(func: &mut IrFunction) {
     }
 
     // 3. Decide which variables qualify as struct pointers and synthesize `StructDef`s.
-    let mut var_to_struct: HashMap<VarId, (String, BTreeMap<i64, (String, CType)>)> =
-        HashMap::new();
+    let mut var_to_struct: StructLayoutMap = HashMap::new();
     let mut synth_defs: Vec<StructDef> = Vec::new();
     let mut node_count = 0usize;
     let mut record_count = 0usize;
@@ -198,7 +200,7 @@ pub fn recover_structs(func: &mut IrFunction) {
         }
     }
 
-    let mut root_struct: HashMap<VarId, (String, BTreeMap<i64, (String, CType)>)> = HashMap::new();
+    let mut root_struct: StructLayoutMap = HashMap::new();
 
     for var in candidates {
         if array_like_vars.contains(&var) {
@@ -449,10 +451,7 @@ fn collect_expr_accesses(
     }
 }
 
-fn rewrite_expr_fields(
-    expr: &Expr,
-    var_to_struct: &HashMap<VarId, (String, BTreeMap<i64, (String, CType)>)>,
-) -> Expr {
+fn rewrite_expr_fields(expr: &Expr, var_to_struct: &StructLayoutMap) -> Expr {
     match expr {
         Expr::Load { addr, bits, signed } => {
             if let Some((base_v, off)) = extract_base_const_offset(addr) {

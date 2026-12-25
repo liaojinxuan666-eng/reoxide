@@ -142,7 +142,8 @@ fn roundtrip_x86_64_elf_gcc_o0() {
         .decompile_all(false, &EmitOptions::default())
         .unwrap();
 
-    // Check high-level idiomatic C quality!
+    // Check high-level idiomatic C quality (including automatic #include emission)!
+    assert!(decompiled.starts_with("#include <stdio.h>\n\n"), "expected automatic #include <stdio.h>:\n{decompiled}");
     assert!(decompiled.contains("for (int i = 0; i < n; i++)"), "expected clean for loop:\n{decompiled}");
     assert!(decompiled.contains("sum += arr[i];"), "expected arr[i] accumulation:\n{decompiled}");
     assert!(decompiled.contains("void bubble_sort(int *arr, int n)"), "expected void bubble_sort:\n{decompiled}");
@@ -150,8 +151,8 @@ fn roundtrip_x86_64_elf_gcc_o0() {
     assert!(decompiled.contains("int nums[5] = {5, 1, 4, 2, 3};"), "expected stack array recovery:\n{decompiled}");
     assert!(decompiled.contains("printf(\"s=%d idx=%d gcd=%d f=%d l=%d m=%d c=%d\\n\""), "expected printf string literal recovery:\n{decompiled}");
 
-    // Round-trip: compile decompiled C with -Wall -Wextra -Werror and verify identical execution!
-    std::fs::write(&dec_src_path, format!("#include <stdio.h>\n{decompiled}")).unwrap();
+    // Round-trip: compile decompiled C DIRECTLY (no manual #include) with -Wall -Wextra -Werror!
+    std::fs::write(&dec_src_path, &decompiled).unwrap();
     let recompile = Command::new("gcc")
         .args([
             "-Wall",
@@ -923,5 +924,167 @@ int day_points(int d) {
         assert!(dec.contains("g_weights[a]"), "{label}: expected g_weights[a]:\n{dec}");
     }
 }
+
+#[test]
+fn auto_includes_prototypes_fortify_and_sse2_math() {
+    let src = r#"
+#include <math.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Node {
+    int val;
+    struct Node *next;
+} Node;
+
+int is_odd(int n);
+
+int is_even(int n) {
+    if (n == 0) return 1;
+    return is_odd(n - 1);
+}
+
+int is_odd(int n) {
+    if (n == 0) return 0;
+    return is_even(n - 1);
+}
+
+int list_sum(const Node *head) {
+    int sum = 0;
+    while (head != NULL) {
+        sum += head->val;
+        head = head->next;
+    }
+    return sum;
+}
+
+double hyp(double a, double b) {
+    return sqrt(a * a + b * b);
+}
+
+double abs_val(double x) {
+    return fabs(x);
+}
+
+double neg_val(double x) {
+    return -x;
+}
+
+char *dup_str(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    char *d = dup_str("ReOxide");
+    printf("argc=%d len=%zu ev=%d hyp=%.2f ab=%.2f ng=%.2f\n",
+           argc, strlen(d), is_even(6), hyp(3.0, 4.0), abs_val(-7.5), neg_val(2.25));
+    free(d);
+    puts("done");
+    return 0;
+}
+"#;
+    let src_path = temp_path("auto_inc.c");
+    let bin_o0 = temp_path("auto_inc_o0");
+    let bin_o2 = temp_path("auto_inc_o2");
+    std::fs::write(&src_path, src).unwrap();
+
+    for (flag, out) in [("-O0", &bin_o0), ("-O2", &bin_o2)] {
+        let st = Command::new("gcc")
+            .args([flag, src_path.to_str().unwrap(), "-lm", "-o", out.to_str().unwrap()])
+            .status()
+            .expect("gcc must be available");
+        assert!(st.success(), "gcc {flag} failed");
+    }
+
+    // 1. -O0 full decompilation: verify automatic #includes, mutual-recursion forward prototype,
+    //    SSE2 fabs/neg/sqrt lifting, and direct compilation with -std=c11 -Wall -Wextra -Werror!
+    let eng0 = Engine::from_file(&bin_o0).unwrap();
+    let dec0 = eng0.decompile_all(false, &EmitOptions::default()).unwrap();
+    assert!(dec0.contains("#include <math.h>\n"), "expected <math.h>:\n{dec0}");
+    assert!(dec0.contains("#include <stdio.h>\n"), "expected <stdio.h>:\n{dec0}");
+    assert!(dec0.contains("#include <stdlib.h>\n"), "expected <stdlib.h>:\n{dec0}");
+    assert!(dec0.contains("#include <string.h>\n"), "expected <string.h>:\n{dec0}");
+    // <stddef.h> is redundant when <stdio.h>/<stdlib.h>/<string.h> are already included.
+    assert!(!dec0.contains("#include <stddef.h>\n"), "redundant <stddef.h> should be elided:\n{dec0}");
+    // Forward prototype for mutual recursion (`is_even` calls `is_odd` defined later).
+    assert!(dec0.contains("int is_odd(int n);\n"), "expected forward prototype for is_odd:\n{dec0}");
+    assert!(dec0.contains("fabs("), "expected -O0 SSE2 fabs lifting:\n{dec0}");
+    assert!(dec0.contains("return -"), "expected -O0 SSE2 unary neg lifting:\n{dec0}");
+    // Single-function decompile of `list_sum` alone must include <stddef.h> for `NULL`.
+    let sigs0 = eng0.compute_internal_signatures();
+    let list_only = eng0
+        .decompile_function(&eng0.find_function("list_sum").unwrap(), &sigs0, &EmitOptions::default())
+        .unwrap();
+    assert!(list_only.starts_with("#include <stddef.h>\n\n"), "expected standalone <stddef.h>:\n{list_only}");
+    // Disabling includes via EmitOptions must omit all `#include` lines.
+    let no_inc = eng0
+        .decompile_all(false, &EmitOptions { emit_includes: false, ..EmitOptions::default() })
+        .unwrap();
+    assert!(!no_inc.contains("#include"), "expected no #include when emit_includes=false:\n{no_inc}");
+
+    let dec0_c = temp_path("auto_inc_dec0.c");
+    let dec0_bin = temp_path("auto_inc_dec0_bin");
+    std::fs::write(&dec0_c, &dec0).unwrap();
+    let cc0 = Command::new("gcc")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            dec0_c.to_str().unwrap(),
+            "-lm",
+            "-o",
+            dec0_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc0.status.success(),
+        "auto-included -O0 C failed direct -Wall -Wextra -Werror compile:\n{}\n--- CODE ---\n{}",
+        String::from_utf8_lossy(&cc0.stderr),
+        dec0
+    );
+    let orig_out = Command::new(&bin_o0).output().unwrap();
+    let dec0_out = Command::new(&dec0_bin).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&orig_out.stdout),
+        String::from_utf8_lossy(&dec0_out.stdout),
+        "auto-included -O0 decompiled output must match original binary!"
+    );
+
+    // 2. -O2 decompilation: verify SSE2 sqrtsd/andpd/xorpd lifting, de-fortification of
+    //    `__printf_chk` / `__memcpy_chk`, canonical `main(int argc, char **argv)`, and prototypes.
+    let eng2 = Engine::from_file(&bin_o2).unwrap();
+    let dec2 = eng2.decompile_all(false, &EmitOptions::default()).unwrap();
+    assert!(dec2.contains("#include <math.h>\n"), "expected <math.h> at -O2:\n{dec2}");
+    assert!(dec2.contains("#include <stdio.h>\n"), "expected <stdio.h> at -O2:\n{dec2}");
+    assert!(dec2.contains("#include <stdlib.h>\n"), "expected <stdlib.h> at -O2:\n{dec2}");
+    assert!(dec2.contains("#include <string.h>\n"), "expected <string.h> at -O2:\n{dec2}");
+    assert!(!dec2.contains("__printf_chk"), "expected de-fortified printf at -O2:\n{dec2}");
+    assert!(!dec2.contains("__memcpy_chk"), "expected de-fortified memcpy at -O2:\n{dec2}");
+    assert!(
+        dec2.contains("double hyp(double a, double b)") && dec2.contains("sqrt(a * a + b * b)"),
+        "expected clean SSE2 sqrtsd lifting for hyp at -O2:\n{dec2}"
+    );
+    assert!(
+        dec2.contains("double abs_val(double") && dec2.contains("fabs("),
+        "expected clean SSE2 andpd->fabs lifting for abs_val at -O2:\n{dec2}"
+    );
+    assert!(
+        dec2.contains("double neg_val(double") && dec2.contains("return -"),
+        "expected clean SSE2 xorpd->neg lifting for neg_val at -O2:\n{dec2}"
+    );
+    assert!(
+        dec2.contains("int main(int argc, char **argv)"),
+        "expected canonical 2-arg main signature at -O2:\n{dec2}"
+    );
+}
+
 
 

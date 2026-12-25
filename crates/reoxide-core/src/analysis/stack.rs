@@ -1,6 +1,9 @@
 use crate::analysis::types::InferredSig;
 use crate::cfg::build_predecessors;
-use crate::ir::abi::{abi_for, lookup_stdlib_signature, parse_printf_arg_is_float, AbiInfo};
+use crate::ir::abi::{
+    abi_for, format_arg_index, is_scanf_family, lookup_stdlib_signature,
+    parse_printf_arg_is_float, AbiInfo,
+};
 use crate::ir::{
     BinOp, CallTarget, CmpOp, CType, Expr, FlagKind, IrFunction, IrStmt, ParamInfo, Terminator,
     VarId,
@@ -996,20 +999,25 @@ fn recover_call_arguments(
                     // Build list of argument kinds: `true` = float arg, `false` = integer/pointer arg.
                     let arg_is_float: Vec<bool> = if let Some(name) = callee_name {
                         if let Some(sig) = lookup_stdlib_signature(name) {
+                            if sig.ret.is_float() {
+                                *ret_dst =
+                                    Some((VarId::Reg(abi.float_ret_reg), sig.ret.bit_width()));
+                            }
                             let mut kinds: Vec<bool> =
                                 sig.params.iter().map(|t| t.is_float()).collect();
                             if sig.variadic {
-                                let fmt_idx = match sig.name {
-                                    "printf" => 0,
-                                    "fprintf" | "sprintf" => 1,
-                                    "snprintf" => 2,
-                                    _ => 0,
-                                };
+                                let fmt_idx = format_arg_index(sig.name);
                                 if let Some(&fmt_reg) = abi.arg_regs.get(fmt_idx) {
                                     if let Some(Expr::StringLit(fmt)) =
                                         recent_reg_expr.get(&fmt_reg)
                                     {
-                                        kinds.extend(parse_printf_arg_is_float(fmt));
+                                        let fmt_kinds = parse_printf_arg_is_float(fmt);
+                                        if is_scanf_family(sig.name) {
+                                            // scanf variadics are always pointers (`&x`), never FP values.
+                                            kinds.extend(fmt_kinds.iter().map(|_| false));
+                                        } else {
+                                            kinds.extend(fmt_kinds);
+                                        }
                                     } else {
                                         for &r in abi.arg_regs.iter().skip(kinds.len()) {
                                             if written_since_call.contains(&r) {

@@ -1,13 +1,20 @@
+pub mod includes;
 pub mod naming;
 
 use crate::ir::{CallTarget, CType, Expr, GlobalDef, GlobalInit, IrFunction, StructDef, UnOp, VarId};
 use crate::structuring::CStmt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub include_header_comment: bool,
     pub emit_structs: bool,
     pub emit_globals: bool,
+    /// Prepend the inferred standard `#include <...>` directives (`<stdio.h>`, `<stdlib.h>`, ...).
+    pub emit_includes: bool,
+    /// Emit forward declarations for internal functions called before their definition
+    /// (for example when `-O2` places `main` before helpers, or for mutual recursion).
+    pub emit_prototypes: bool,
 }
 
 impl Default for EmitOptions {
@@ -16,8 +23,52 @@ impl Default for EmitOptions {
             include_header_comment: false,
             emit_structs: true,
             emit_globals: true,
+            emit_includes: true,
+            emit_prototypes: true,
         }
     }
+}
+
+/// Maps glibc `_FORTIFY_SOURCE` / ISO C99 alias entry points back to the portable libc call.
+///
+/// Returns the canonical name and the argument indices that must be dropped
+/// (e.g. `__printf_chk(flag, fmt, ...)` -> `printf(fmt, ...)`).
+pub fn canonical_libc_call(name: &str) -> Option<(&'static str, &'static [usize])> {
+    let r: (&'static str, &'static [usize]) = match name {
+        "__printf_chk" => ("printf", &[0]),
+        "__vprintf_chk" => ("vprintf", &[0]),
+        "__fprintf_chk" => ("fprintf", &[1]),
+        "__vfprintf_chk" => ("vfprintf", &[1]),
+        "__dprintf_chk" => ("dprintf", &[1]),
+        "__sprintf_chk" => ("sprintf", &[1, 2]),
+        "__vsprintf_chk" => ("vsprintf", &[1, 2]),
+        "__snprintf_chk" => ("snprintf", &[2, 3]),
+        "__vsnprintf_chk" => ("vsnprintf", &[2, 3]),
+        "__memcpy_chk" => ("memcpy", &[3]),
+        "__memmove_chk" => ("memmove", &[3]),
+        "__mempcpy_chk" => ("mempcpy", &[3]),
+        "__memset_chk" => ("memset", &[3]),
+        "__strcpy_chk" => ("strcpy", &[2]),
+        "__stpcpy_chk" => ("stpcpy", &[2]),
+        "__strcat_chk" => ("strcat", &[2]),
+        "__strncpy_chk" => ("strncpy", &[3]),
+        "__stpncpy_chk" => ("stpncpy", &[3]),
+        "__strncat_chk" => ("strncat", &[3]),
+        "__fgets_chk" => ("fgets", &[1]),
+        "__read_chk" => ("read", &[3]),
+        "__isoc99_scanf" | "__isoc23_scanf" => ("scanf", &[]),
+        "__isoc99_fscanf" | "__isoc23_fscanf" => ("fscanf", &[]),
+        "__isoc99_sscanf" | "__isoc23_sscanf" => ("sscanf", &[]),
+        "__isoc99_vscanf" | "__isoc23_vscanf" => ("vscanf", &[]),
+        "__isoc99_vfscanf" | "__isoc23_vfscanf" => ("vfscanf", &[]),
+        "__isoc99_vsscanf" | "__isoc23_vsscanf" => ("vsscanf", &[]),
+        "__isoc23_strtol" => ("strtol", &[]),
+        "__isoc23_strtoul" => ("strtoul", &[]),
+        "__isoc23_strtoll" => ("strtoll", &[]),
+        "__isoc23_strtoull" => ("strtoull", &[]),
+        _ => return None,
+    };
+    Some(r)
 }
 
 /// Emits C `static` global variable and `.rodata` constant lookup table definitions.
@@ -114,6 +165,164 @@ fn c_type_align(ty: &CType) -> u64 {
     }
 }
 
+/// Formats a C function signature (`int foo(int a, int b)`) using the same semantic parameter
+/// names as [`emit_c_function`], suitable for both definitions and forward declarations.
+pub fn format_c_signature(func: &IrFunction, ast: &[CStmt]) -> String {
+    let names = naming::assign_semantic_names(func, ast);
+    format_c_signature_with_names(func, &names)
+}
+
+fn format_c_signature_with_names(func: &IrFunction, names: &HashMap<VarId, String>) -> String {
+    let ret_ty = if func.name == "main" {
+        "int".to_string()
+    } else {
+        func.ret_type.to_c_type()
+    };
+
+    let params_str = if func.params.is_empty() {
+        "void".to_string()
+    } else if func.name == "main" && func.params.len() == 1 {
+        let p0 = names
+            .get(&func.params[0].id)
+            .cloned()
+            .unwrap_or_else(|| "argc".to_string());
+        format!("int {p0}, char **argv")
+    } else {
+        func.params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let pname = names
+                    .get(&p.id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{idx}"));
+                if func.name == "main" && func.params.len() == 2 {
+                    if idx == 0 {
+                        format!("int {pname}")
+                    } else {
+                        format!("char **{pname}")
+                    }
+                } else {
+                    p.ty.format_decl(&pname)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if ret_ty.ends_with('*') {
+        format!("{ret_ty}{}({params_str})", func.name)
+    } else {
+        format!("{ret_ty} {}({params_str})", func.name)
+    }
+}
+
+/// Collects all direct callee names referenced anywhere in a structured function AST.
+pub fn collect_direct_calls(ast: &[CStmt], out: &mut HashSet<String>) {
+    for st in ast {
+        match st {
+            CStmt::Assign { value, .. }
+            | CStmt::CompoundAssign { value, .. }
+            | CStmt::ExprStmt(value)
+            | CStmt::Return(Some(value)) => collect_direct_calls_expr(value, out),
+            CStmt::Store { addr, value, .. } => {
+                collect_direct_calls_expr(addr, out);
+                collect_direct_calls_expr(value, out);
+            }
+            CStmt::ArrayStore { base, index, value } => {
+                collect_direct_calls_expr(base, out);
+                collect_direct_calls_expr(index, out);
+                collect_direct_calls_expr(value, out);
+            }
+            CStmt::FieldStore { base, value, .. } => {
+                collect_direct_calls_expr(base, out);
+                collect_direct_calls_expr(value, out);
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_direct_calls_expr(cond, out);
+                collect_direct_calls(then_body, out);
+                collect_direct_calls(else_body, out);
+            }
+            CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+                collect_direct_calls_expr(cond, out);
+                collect_direct_calls(body, out);
+            }
+            CStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i_st) = init {
+                    collect_direct_calls(std::slice::from_ref(i_st), out);
+                }
+                collect_direct_calls_expr(cond, out);
+                if let Some(s_st) = step {
+                    collect_direct_calls(std::slice::from_ref(s_st), out);
+                }
+                collect_direct_calls(body, out);
+            }
+            CStmt::Switch {
+                expr,
+                cases,
+                default,
+            } => {
+                collect_direct_calls_expr(expr, out);
+                for (_, b) in cases {
+                    collect_direct_calls(b, out);
+                }
+                if let Some(d) = default {
+                    collect_direct_calls(d, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_direct_calls_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Call { target, args, .. } => {
+            if let CallTarget::Direct { name: Some(n), .. } = target {
+                out.insert(n.clone());
+            } else if let CallTarget::Indirect(inner) = target {
+                collect_direct_calls_expr(inner, out);
+            }
+            for a in args {
+                collect_direct_calls_expr(a, out);
+            }
+        }
+        Expr::AddrOf(x)
+        | Expr::Load { addr: x, .. }
+        | Expr::Unary { expr: x, .. }
+        | Expr::Cast { expr: x, .. }
+        | Expr::FieldAccess { base: x, .. } => collect_direct_calls_expr(x, out),
+        Expr::ArrayIndex { base, index, .. } => {
+            collect_direct_calls_expr(base, out);
+            collect_direct_calls_expr(index, out);
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::Compare { lhs, rhs, .. } => {
+            collect_direct_calls_expr(lhs, out);
+            collect_direct_calls_expr(rhs, out);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_direct_calls_expr(cond, out);
+            collect_direct_calls_expr(then_expr, out);
+            collect_direct_calls_expr(else_expr, out);
+        }
+        _ => {}
+    }
+}
+
 /// Emits clean, compilable, idiomatic C source code from a structured function AST.
 pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> String {
     let names = naming::assign_semantic_names(func, ast);
@@ -169,38 +378,26 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
     }
 
     // Function signature
-    let ret_ty = if func.name == "main" {
-        "int".to_string()
-    } else {
-        func.ret_type.to_c_type()
-    };
+    let sig = format_c_signature_with_names(func, &names);
+    out.push_str(&format!("{sig} {{\n"));
 
-    let params_str = if func.params.is_empty() {
-        "void".to_string()
-    } else {
-        func.params
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                let pname = names.get(&p.id).cloned().unwrap_or_else(|| format!("arg{idx}"));
-                if func.name == "main" && func.params.len() == 2 {
-                    if idx == 0 {
-                        format!("int {pname}")
-                    } else {
-                        format!("char **{pname}")
-                    }
-                } else {
-                    p.ty.format_decl(&pname)
+    // Standard C `main` only permits 0 or 2 arguments; silence `-Wunused-parameter` when one is unused.
+    if func.name == "main" {
+        if func.params.len() == 1 {
+            out.push_str("    (void)argv;\n");
+        } else if func.params.len() == 2 {
+            let mut used_in_body: Vec<VarId> = Vec::new();
+            let mut seen_used: BTreeSet<VarId> = BTreeSet::new();
+            let empty_params: HashSet<VarId> = HashSet::new();
+            collect_locals_in_stmts(ast, &empty_params, &mut used_in_body, &mut seen_used);
+            for p in &func.params {
+                if !seen_used.contains(&p.id)
+                    && let Some(pname) = names.get(&p.id)
+                {
+                    out.push_str(&format!("    (void){pname};\n"));
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    if ret_ty.ends_with('*') {
-        out.push_str(&format!("{ret_ty}{}({params_str}) {{\n", func.name));
-    } else {
-        out.push_str(&format!("{ret_ty} {}({params_str}) {{\n", func.name));
+            }
+        }
     }
 
     let mut declared: HashSet<VarId> = param_set;
@@ -228,7 +425,11 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
 
     emitter.emit_stmts(ast, 1, true);
     emitter.out.push_str("}\n");
-    emitter.out
+    if opts.emit_includes {
+        includes::prepend_includes(&emitter.out)
+    } else {
+        emitter.out
+    }
 }
 
 #[derive(Clone)]
@@ -838,13 +1039,29 @@ impl<'a> Emitter<'a> {
                 wrap_if(out, 3, parent_prec)
             }
             Expr::Call { target, args, .. } => {
+                let mut dropped: &[usize] = &[];
                 let callee = match target {
-                    CallTarget::Direct { addr, name } => name
-                        .clone()
-                        .unwrap_or_else(|| format!("sub_{addr:x}")),
+                    CallTarget::Direct { addr, name } => match name {
+                        Some(n) => match canonical_libc_call(n) {
+                            // Only rewrite when the recovered arity covers every dropped slot.
+                            Some((canon, drop))
+                                if drop.iter().all(|&d| d < args.len()) =>
+                            {
+                                dropped = drop;
+                                canon.to_string()
+                            }
+                            _ => n.clone(),
+                        },
+                        None => format!("sub_{addr:x}"),
+                    },
                     CallTarget::Indirect(e) => format!("(*{})", self.format_expr(e, 0)),
                 };
-                let args_s: Vec<String> = args.iter().map(|a| self.format_expr(a, 0)).collect();
+                let args_s: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !dropped.contains(i))
+                    .map(|(_, a)| self.format_expr(a, 0))
+                    .collect();
                 format!("{callee}({})", args_s.join(", "))
             }
             Expr::FlagCond(_) => "0".into(),

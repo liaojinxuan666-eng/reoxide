@@ -115,9 +115,11 @@ pub struct BinaryImage {
     pub relocations: Vec<Relocation>,
     symbol_by_addr: HashMap<u64, usize>,
     reloc_by_addr: HashMap<u64, usize>,
+    relocs_by_vaddr: Vec<(u64, usize)>,
 }
 
 impl BinaryImage {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         format: BinaryFormat,
         arch: Arch,
@@ -143,6 +145,7 @@ impl BinaryImage {
             relocations,
             symbol_by_addr: HashMap::new(),
             reloc_by_addr: HashMap::new(),
+            relocs_by_vaddr: Vec::new(),
         };
         img.rebuild_indices();
         img
@@ -169,9 +172,13 @@ impl BinaryImage {
             }
         }
         self.reloc_by_addr.clear();
+        self.relocs_by_vaddr.clear();
+        self.relocs_by_vaddr.reserve(self.relocations.len());
         for (idx, rel) in self.relocations.iter().enumerate() {
             self.reloc_by_addr.insert(rel.vaddr, idx);
+            self.relocs_by_vaddr.push((rel.vaddr, idx));
         }
+        self.relocs_by_vaddr.sort_unstable();
     }
 
     /// Auto-detect binary format and parse ELF, PE/COFF, or Mach-O.
@@ -288,9 +295,11 @@ impl BinaryImage {
     }
 
     pub fn relocation_in_range(&self, start: u64, end: u64) -> Option<&Relocation> {
-        self.relocations
-            .iter()
-            .find(|r| r.vaddr >= start && r.vaddr < end)
+        let pos = self.relocs_by_vaddr.partition_point(|&(va, _)| va < start);
+        self.relocs_by_vaddr
+            .get(pos)
+            .filter(|&&(va, _)| va < end)
+            .map(|&(_, idx)| &self.relocations[idx])
     }
 
     /// Returns all discovered functions with inferred sizes.
@@ -334,7 +343,7 @@ impl BinaryImage {
             .filter(|s| !s.is_external && s.kind == SymbolKind::Function)
             .filter_map(|s| self.section_containing(s.addr).map(|sec| (sec.index, s.addr)))
             .collect();
-        all_code_addrs.sort();
+        all_code_addrs.sort_unstable();
         all_code_addrs.dedup();
 
         let mut spans = Vec::with_capacity(dedup.len());
@@ -342,9 +351,10 @@ impl BinaryImage {
             let sec = &self.sections[sec_idx];
             let sec_end = sec.vaddr + sec.data.len() as u64;
             if size == 0 {
+                let pos = all_code_addrs.partition_point(|&(s, a)| (s, a) <= (sec_idx, addr));
                 let next_addr = all_code_addrs
-                    .iter()
-                    .find(|&&(s, a)| s == sec_idx && a > addr)
+                    .get(pos)
+                    .filter(|&&(s, _)| s == sec_idx)
                     .map(|&(_, a)| a)
                     .unwrap_or(sec_end);
                 size = next_addr.saturating_sub(addr);

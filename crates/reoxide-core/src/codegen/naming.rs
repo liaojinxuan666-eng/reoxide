@@ -36,19 +36,23 @@ pub fn assign_semantic_names(func: &IrFunction, ast: &[CStmt]) -> HashMap<VarId,
     let mut used_names: HashSet<String> = HashSet::new();
     used_names.insert(func.name.clone());
     for kw in [
-        "int", "long", "char", "void", "for", "while", "do", "if", "else", "switch", "case",
-        "default", "break", "continue", "return", "const", "unsigned", "signed", "short",
-        "struct", "sizeof", "static", "extern", "typedef", "goto", "auto", "register",
+        "int", "long", "char", "void", "float", "double", "bool", "true", "false", "NULL", "for",
+        "while", "do", "if", "else", "switch", "case", "default", "break", "continue", "return",
+        "const", "unsigned", "signed", "short", "struct", "union", "enum", "sizeof", "static",
+        "extern", "typedef", "goto", "auto", "register", "volatile", "inline", "restrict",
     ] {
         used_names.insert(kw.to_string());
     }
 
     let mut names: HashMap<VarId, String> = HashMap::new();
 
-    // Special case: `main(int argc, char **argv)`
+    // Special case: `main(int argc, char **argv)` (also when `-O2` elides an unused `argv`)
     if func.name == "main" && func.params.len() == 2 {
         names.insert(func.params[0].id, alloc_name("argc", &mut used_names));
         names.insert(func.params[1].id, alloc_name("argv", &mut used_names));
+    } else if func.name == "main" && func.params.len() == 1 {
+        names.insert(func.params[0].id, alloc_name("argc", &mut used_names));
+        used_names.insert("argv".to_string());
     } else {
         // Count parameter categories for smart naming (`a, b` vs `n`, `dst, src` vs `str`).
         let int_param_count = func
@@ -155,23 +159,21 @@ pub fn assign_semantic_names(func: &IrFunction, ast: &[CStmt]) -> HashMap<VarId,
                 .unwrap_or("idx");
             loop_idx_cursor += 1;
             n
-        } else if u.map_or(false, |x| x.is_swap_tmp) {
+        } else if u.is_some_and(|x| x.is_swap_tmp) {
             "tmp"
-        } else if u.map_or(false, |x| x.init_zero && x.updated_plus_eq && x.is_loop_bound) {
+        } else if u.is_some_and(|x| x.init_zero && x.updated_plus_eq && x.is_loop_bound) {
             "off"
-        } else if u.map_or(false, |x| x.init_zero && x.updated_plus_eq) {
+        } else if u.is_some_and(|x| x.init_zero && x.updated_plus_eq) {
             "sum"
-        } else if u.map_or(false, |x| x.init_one && x.updated_mul_eq) {
+        } else if u.is_some_and(|x| x.init_one && x.updated_mul_eq) {
             "result"
-        } else if u.map_or(false, |x| x.init_zero && x.updated_inc && !x.is_for_index) {
+        } else if u.is_some_and(|x| x.init_zero && x.updated_inc && !x.is_for_index) {
             "count"
-        } else if ty.map_or(false, is_char_ptr) {
+        } else if ty.is_some_and(|t| t.is_pointer()) {
             "ptr"
-        } else if ty.map_or(false, |t| t.is_pointer()) {
-            "ptr"
-        } else if u.map_or(false, |x| x.is_returned) {
+        } else if u.is_some_and(|x| x.is_returned) {
             "result"
-        } else if u.map_or(false, |x| x.assigned_from_array) {
+        } else if u.is_some_and(|x| x.assigned_from_array) {
             "val"
         } else {
             "x"

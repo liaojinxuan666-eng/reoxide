@@ -3,7 +3,7 @@ use crate::ir::{BinOp, CallTarget, CType, Expr, IrFunction, IrStmt, Terminator, 
 use std::collections::{BTreeSet, HashMap};
 
 /// Inferred interprocedural signature for an internal function in the same binary.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferredSig {
     pub params: Vec<CType>,
     pub ret: CType,
@@ -667,10 +667,8 @@ pub fn expr_type(
             bits: *bits,
             signed: true,
         }),
-        Expr::IntLit { bits, .. } => CType::Int {
-            bits: (*bits).min(32).max(32),
-            signed: true,
-        },
+        // Integer literals promote to `int` in C expressions.
+        Expr::IntLit { .. } => CType::i32(),
         Expr::FloatLit { bits, .. } => CType::Float { bits: *bits },
         Expr::StringLit(_) => CType::char_ptr(true),
         Expr::Compare { .. } => CType::i32(),
@@ -700,7 +698,6 @@ pub fn expr_type(
         Expr::Cast { ty, .. } => ty.clone(),
         Expr::Call {
             target: CallTarget::Direct { name: Some(n), .. },
-            ret_bits,
             ..
         } => {
             if let Some(sig) = lookup_stdlib_signature(n) {
@@ -708,10 +705,8 @@ pub fn expr_type(
             } else if let Some(sig) = known_sigs.get(n) {
                 sig.ret.clone()
             } else {
-                CType::Int {
-                    bits: (*ret_bits).min(32).max(32),
-                    signed: true,
-                }
+                // Unknown external callee: C's implicit default return type is `int`.
+                CType::i32()
             }
         }
         Expr::Ternary {
@@ -723,6 +718,20 @@ pub fn expr_type(
             expr_type(else_expr, var_types, known_sigs),
         ),
         Expr::Binary { op, bits, .. } if op.is_float() => CType::Float { bits: *bits },
+        Expr::Unary {
+            op: crate::ir::UnOp::Neg,
+            expr,
+            bits,
+        } => {
+            if expr_type(expr, var_types, known_sigs).is_float() {
+                CType::Float { bits: *bits }
+            } else {
+                CType::Int {
+                    bits: *bits,
+                    signed: true,
+                }
+            }
+        }
         Expr::Binary { bits, .. } | Expr::Unary { bits, .. } => CType::Int {
             bits: *bits,
             signed: true,
