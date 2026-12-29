@@ -26,7 +26,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn u16(&self, off: usize) -> Result<u16> {
-        if off + 2 > self.data.len() {
+        if off.checked_add(2).is_none_or(|end| end > self.data.len()) {
             return Err(Error::OutOfBounds {
                 offset: off,
                 len: self.data.len(),
@@ -40,7 +40,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&self, off: usize) -> Result<u32> {
-        if off + 4 > self.data.len() {
+        if off.checked_add(4).is_none_or(|end| end > self.data.len()) {
             return Err(Error::OutOfBounds {
                 offset: off,
                 len: self.data.len(),
@@ -59,7 +59,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u64(&self, off: usize) -> Result<u64> {
-        if off + 8 > self.data.len() {
+        if off.checked_add(8).is_none_or(|end| end > self.data.len()) {
             return Err(Error::OutOfBounds {
                 offset: off,
                 len: self.data.len(),
@@ -160,11 +160,20 @@ pub fn parse_elf(bytes: &[u8]) -> Result<BinaryImage> {
         )
     };
 
-    let mut raw_shdrs = Vec::with_capacity(shnum);
-    if shoff != 0 && shnum > 0 && shentsize > 0 {
-        for i in 0..shnum {
-            let base = shoff + i * shentsize;
-            if base + shentsize > bytes.len() {
+    let min_shentsize = if format == BinaryFormat::Elf64 { 64 } else { 40 };
+    let max_shdrs = if shentsize >= min_shentsize {
+        bytes.len().saturating_sub(shoff) / shentsize
+    } else {
+        0
+    };
+    let bounded_shnum = shnum.min(max_shdrs);
+    let mut raw_shdrs = Vec::with_capacity(bounded_shnum);
+    if shoff != 0 && bounded_shnum > 0 && shentsize >= min_shentsize {
+        for i in 0..bounded_shnum {
+            let Some(base) = i.checked_mul(shentsize).and_then(|o| shoff.checked_add(o)) else {
+                break;
+            };
+            if base.checked_add(shentsize).is_none_or(|e| e > bytes.len()) {
                 break;
             }
             let sh = if format == BinaryFormat::Elf64 {
@@ -214,8 +223,8 @@ pub fn parse_elf(bytes: &[u8]) -> Result<BinaryImage> {
 
         let vaddr = if is_relocatable && is_alloc && sh.addr == 0 && sh.size > 0 {
             let assigned = synth_cursor;
-            let step = ((sh.size + 0xFFF) & !0xFFF).max(0x1000);
-            synth_cursor += step;
+            let step = (sh.size.saturating_add(0xFFF) & !0xFFF).max(0x1000);
+            synth_cursor = synth_cursor.saturating_add(step);
             assigned
         } else {
             sh.addr
@@ -254,18 +263,24 @@ pub fn parse_elf(bytes: &[u8]) -> Result<BinaryImage> {
             .get(sh.link as usize)
             .and_then(|s| slice_section(bytes, s))
             .unwrap_or(&[]);
+        let min_sym_size = if format == BinaryFormat::Elf64 { 24 } else { 16 };
         let entsize = if sh.entsize > 0 {
             sh.entsize as usize
-        } else if format == BinaryFormat::Elf64 {
-            24
         } else {
-            16
+            min_sym_size
         };
-        let count = (sh.size as usize) / entsize;
+        if entsize < min_sym_size {
+            continue;
+        }
+        let sh_off = sh.offset as usize;
+        let avail = bytes.len().saturating_sub(sh_off);
+        let count = (sh.size as usize).min(avail) / entsize;
         let mut table = Vec::with_capacity(count);
         for i in 0..count {
-            let base = sh.offset as usize + i * entsize;
-            if base + entsize > bytes.len() {
+            let Some(base) = i.checked_mul(entsize).and_then(|o| sh_off.checked_add(o)) else {
+                break;
+            };
+            if base.checked_add(entsize).is_none_or(|e| e > bytes.len()) {
                 break;
             }
             let (st_name, st_info, st_shndx, st_value, st_size) = if format == BinaryFormat::Elf64
@@ -416,8 +431,8 @@ pub fn parse_elf(bytes: &[u8]) -> Result<BinaryImage> {
             };
 
             // Patch RV64 relocatable data/rodata jump-table entries (`R_RISCV_ADD32`=35, `SUB32`=39, `ADD64`=36, `SUB64`=40).
-            if is_relocatable && arch == Arch::RiscV64 && target_sec_idx < sections.len() {
-                if let Some(ta) = target_addr {
+            if is_relocatable && arch == Arch::RiscV64 && target_sec_idx < sections.len()
+                && let Some(ta) = target_addr {
                     let sec = &mut sections[target_sec_idx];
                     if !sec.executable && !sec.is_nobits {
                         let off = r_offset as usize;
@@ -458,7 +473,6 @@ pub fn parse_elf(bytes: &[u8]) -> Result<BinaryImage> {
                         }
                     }
                 }
-            }
 
             if !sym_name.is_empty() {
                 got_to_sym.insert(rel_vaddr, sym_name.clone());

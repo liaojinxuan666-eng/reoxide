@@ -314,11 +314,10 @@ pub fn build_predecessors(func: &IrFunction) -> BTreeMap<u64, Vec<u64>> {
     }
     for (&addr, blk) in &func.blocks {
         for s in blk.term.successors() {
-            if let Some(v) = preds.get_mut(&s) {
-                if !v.contains(&addr) {
+            if let Some(v) = preds.get_mut(&s)
+                && !v.contains(&addr) {
                     v.push(addr);
                 }
-            }
         }
     }
     preds

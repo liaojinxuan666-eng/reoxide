@@ -105,8 +105,8 @@ pub fn recover_idioms(
 fn try_fold_rodata_float(expr: &Expr, image: &BinaryImage) -> Expr {
     match expr {
         Expr::Load { addr, bits, .. } => {
-            if let Expr::IntLit { value: va, .. } = addr.as_ref() {
-                if *va > 0 {
+            if let Expr::IntLit { value: va, .. } = addr.as_ref()
+                && *va > 0 {
                     let va_u = *va as u64;
                     if let Some(sec) = image.section_containing(va_u) {
                         let is_const_pool = (!sec.writable && !sec.is_nobits)
@@ -126,18 +126,16 @@ fn try_fold_rodata_float(expr: &Expr, image: &BinaryImage) -> Expr {
                                         return Expr::FloatLit { value: v, bits: 64 };
                                     }
                                 }
-                            } else if *bits == 32 {
-                                if let Some(b) = image.read_bytes(va_u, 4) {
+                            } else if *bits == 32
+                                && let Some(b) = image.read_bytes(va_u, 4) {
                                     let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
                                     if v.is_finite() {
                                         return Expr::FloatLit { value: v, bits: 32 };
                                     }
                                 }
-                            }
                         }
                     }
                 }
-            }
             expr.clone()
         }
         // Raw IEEE-754 bit pattern moved from GPR (e.g. ARM64 `movz/movk x8, #0x4009...; fmov d1, x8`
@@ -257,8 +255,8 @@ fn rewrite_expr_idioms(
             }
 
             // ARM64 remainder idiom: `a - (a / b) * b` or `a - b * (a / b)` -> `a % b`!
-            if *op == BinOp::Sub {
-                if let Some((rem_op, a, b)) = match_div_mul_remainder(&l, &r) {
+            if *op == BinOp::Sub
+                && let Some((rem_op, a, b)) = match_div_mul_remainder(&l, &r) {
                     return Expr::Binary {
                         op: rem_op,
                         lhs: Box::new(a),
@@ -266,15 +264,14 @@ fn rewrite_expr_idioms(
                         bits: *bits,
                     };
                 }
-            }
 
             // Signed division by power-of-2:
             // - x86-64: `(x + (x >> 31)) >> 1`
             // - ARM64:  `(x >= 0 ? x : x + 1) >> 1`
-            if *op == BinOp::Sar {
-                if let Expr::IntLit { value: shift, .. } = &r {
-                    if *shift >= 1 && *shift <= 16 {
-                        if let Some(div_base) = match_signed_pow2_div(&l, *shift) {
+            if *op == BinOp::Sar
+                && let Expr::IntLit { value: shift, .. } = &r
+                    && *shift >= 1 && *shift <= 16
+                        && let Some(div_base) = match_signed_pow2_div(&l, *shift) {
                             return Expr::Binary {
                                 op: BinOp::SDiv,
                                 lhs: Box::new(div_base),
@@ -282,16 +279,12 @@ fn rewrite_expr_idioms(
                                 bits: *bits,
                             };
                         }
-                    }
-                }
-            }
 
             // `StringLit + 0` (from ARM64 ADRP + ADD #0 or relocation) -> `StringLit`
-            if *op == BinOp::Add {
-                if let (Expr::StringLit(_), Expr::IntLit { value: 0, .. }) = (&l, &r) {
+            if *op == BinOp::Add
+                && let (Expr::StringLit(_), Expr::IntLit { value: 0, .. }) = (&l, &r) {
                     return l;
                 }
-            }
 
             Expr::Binary {
                 op: *op,
@@ -313,11 +306,10 @@ fn rewrite_expr_idioms(
         Expr::Cast { expr, ty, is_sext } => {
             let inner = rewrite_expr_idioms(expr, image, known_sigs);
             // Strip redundant cast around ArrayIndex of same width
-            if let Expr::ArrayIndex { elem_bits, .. } = &inner {
-                if *elem_bits == ty.bit_width() {
+            if let Expr::ArrayIndex { elem_bits, .. } = &inner
+                && *elem_bits == ty.bit_width() {
                     return inner;
                 }
-            }
             Expr::Cast {
                 expr: Box::new(inner),
                 ty: ty.clone(),
@@ -516,16 +508,14 @@ fn match_scaled_index(expr: &Expr, elem_bytes: i64) -> Option<Expr> {
             rhs,
             ..
         } => {
-            if let Expr::IntLit { value, .. } = rhs.as_ref() {
-                if *value == elem_bytes {
+            if let Expr::IntLit { value, .. } = rhs.as_ref()
+                && *value == elem_bytes {
                     return Some(strip_index_cast(lhs));
                 }
-            }
-            if let Expr::IntLit { value, .. } = lhs.as_ref() {
-                if *value == elem_bytes {
+            if let Expr::IntLit { value, .. } = lhs.as_ref()
+                && *value == elem_bytes {
                     return Some(strip_index_cast(rhs));
                 }
-            }
             None
         }
         Expr::Binary {
@@ -534,11 +524,10 @@ fn match_scaled_index(expr: &Expr, elem_bytes: i64) -> Option<Expr> {
             rhs,
             ..
         } => {
-            if let (Some(sh), Expr::IntLit { value, .. }) = (shift_needed, rhs.as_ref()) {
-                if *value == sh {
+            if let (Some(sh), Expr::IntLit { value, .. }) = (shift_needed, rhs.as_ref())
+                && *value == sh {
                     return Some(strip_index_cast(lhs));
                 }
-            }
             None
         }
         _ => None,
@@ -596,8 +585,7 @@ fn match_div_mul_remainder(lhs: &Expr, rhs: &Expr) -> Option<(BinOp, Expr, Expr)
             rhs: b,
             ..
         } = div_e
-        {
-            if a.as_ref() == lhs && b.as_ref() == fac {
+            && a.as_ref() == lhs && b.as_ref() == fac {
                 let rem_op = if *dop == BinOp::SDiv {
                     BinOp::SRem
                 } else {
@@ -605,7 +593,6 @@ fn match_div_mul_remainder(lhs: &Expr, rhs: &Expr) -> Option<(BinOp, Expr, Expr)
                 };
                 return Some((rem_op, lhs.clone(), fac.clone()));
             }
-        }
         None
     };
     check(m1, m2).or_else(|| check(m2, m1))
@@ -620,30 +607,23 @@ fn match_signed_pow2_div(lhs: &Expr, shift: i64) -> Option<Expr> {
         else_expr,
         ..
     } = lhs
-    {
-        if let Expr::Compare {
+        && let Expr::Compare {
             op: crate::ir::CmpOp::SGe,
             lhs: cl,
             rhs: cr,
         } = cond.as_ref()
-        {
-            if cl == then_expr && matches!(cr.as_ref(), Expr::IntLit { value: 0, .. }) {
-                if let Expr::Binary {
+            && cl == then_expr && matches!(cr.as_ref(), Expr::IntLit { value: 0, .. })
+                && let Expr::Binary {
                     op: BinOp::Add,
                     lhs: el,
                     rhs: er,
                     ..
                 } = else_expr.as_ref()
-                {
-                    if el == then_expr
+                    && el == then_expr
                         && matches!(er.as_ref(), Expr::IntLit { value, .. } if *value == mask)
                     {
                         return Some((**then_expr).clone());
                     }
-                }
-            }
-        }
-    }
 
     // x86-64 Pattern: `x + (x >> 31)` for shift == 1 or `x + ((x >> 31) & mask)`
     if let Expr::Binary {

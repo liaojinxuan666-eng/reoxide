@@ -37,20 +37,18 @@ pub fn recover_structs(func: &mut IrFunction) {
                         rhs,
                         ..
                     } = value
-                    {
-                        if matches!(lhs.as_ref(), Expr::Var { id, .. } if id == dst)
+                        && matches!(lhs.as_ref(), Expr::Var { id, .. } if id == dst)
                             && matches!(rhs.as_ref(), Expr::IntLit { value: c, .. } if matches!(*c, 1 | 2 | 4 | 8))
                         {
                             array_like_vars.insert(*dst);
                         }
-                    }
 
                     // Check for self-referential linked-list chase: `p = *(void **)(p + off)`!
                     let dst_is_float = matches!(dst, VarId::Reg(r) if is_float_reg_id(*r))
-                        || func.var_types.get(dst).map_or(false, |t| t.is_float());
-                    if let Expr::Load { addr, bits: 64, .. } = value {
-                        if let Some((base_v, off)) = extract_base_const_offset(addr) {
-                            if base_v == *dst && off >= 0 {
+                        || func.var_types.get(dst).is_some_and(|t| t.is_float());
+                    if let Expr::Load { addr, bits: 64, .. } = value
+                        && let Some((base_v, off)) = extract_base_const_offset(addr)
+                            && base_v == *dst && off >= 0 {
                                 let entry = field_hints
                                     .entry(base_v)
                                     .or_default()
@@ -65,8 +63,6 @@ pub fn recover_structs(func: &mut IrFunction) {
                                 entry.is_self_ptr = true;
                                 continue;
                             }
-                        }
-                    }
 
                     collect_expr_accesses(
                         value,
@@ -151,11 +147,9 @@ pub fn recover_structs(func: &mut IrFunction) {
                 value: Expr::Var { id: src, .. },
                 ..
             } = st
-            {
-                if dst != src && (field_hints.contains_key(dst) || field_hints.contains_key(src)) {
+                && dst != src && (field_hints.contains_key(dst) || field_hints.contains_key(src)) {
                     alias_pairs.push((*dst, *src));
                 }
-            }
         }
     }
     // Propagate struct hints across aliases (`cur` <-> `head`) if neither is array-like.
@@ -290,9 +284,9 @@ pub fn recover_structs(func: &mut IrFunction) {
                 }
                 IrStmt::Store { addr, bits, value } => {
                     let clean_val = rewrite_expr_fields(value, &var_to_struct);
-                    if let Some((base_v, off)) = extract_base_const_offset(addr) {
-                        if let Some((_, fmap)) = var_to_struct.get(&base_v) {
-                            if let Some((fname, _)) = fmap.get(&off) {
+                    if let Some((base_v, off)) = extract_base_const_offset(addr)
+                        && let Some((_, fmap)) = var_to_struct.get(&base_v)
+                            && let Some((fname, _)) = fmap.get(&off) {
                                 *st = IrStmt::FieldStore {
                                     base: Expr::var(base_v, 64),
                                     field: fname.clone(),
@@ -302,8 +296,6 @@ pub fn recover_structs(func: &mut IrFunction) {
                                 };
                                 continue;
                             }
-                        }
-                    }
                     *addr = rewrite_expr_fields(addr, &var_to_struct);
                     *value = clean_val;
                 }
@@ -364,18 +356,14 @@ fn extract_base_const_offset(addr: &Expr) -> Option<(VarId, i64)> {
         } => {
             if let (Expr::Var { id, .. }, Expr::IntLit { value, .. }) =
                 (lhs.as_ref(), rhs.as_ref())
-            {
-                if *value >= 0 && *value < 0x1000 {
+                && *value >= 0 && *value < 0x1000 {
                     return Some((*id, *value));
                 }
-            }
             if let (Expr::IntLit { value, .. }, Expr::Var { id, .. }) =
                 (lhs.as_ref(), rhs.as_ref())
-            {
-                if *value >= 0 && *value < 0x1000 {
+                && *value >= 0 && *value < 0x1000 {
                     return Some((*id, *value));
                 }
-            }
             None
         }
         _ => None,
@@ -454,9 +442,9 @@ fn collect_expr_accesses(
 fn rewrite_expr_fields(expr: &Expr, var_to_struct: &StructLayoutMap) -> Expr {
     match expr {
         Expr::Load { addr, bits, signed } => {
-            if let Some((base_v, off)) = extract_base_const_offset(addr) {
-                if let Some((_, fmap)) = var_to_struct.get(&base_v) {
-                    if let Some((fname, fty)) = fmap.get(&off) {
+            if let Some((base_v, off)) = extract_base_const_offset(addr)
+                && let Some((_, fmap)) = var_to_struct.get(&base_v)
+                    && let Some((fname, fty)) = fmap.get(&off) {
                         return Expr::FieldAccess {
                             base: Box::new(Expr::var(base_v, 64)),
                             field: fname.clone(),
@@ -465,8 +453,6 @@ fn rewrite_expr_fields(expr: &Expr, var_to_struct: &StructLayoutMap) -> Expr {
                             is_float: fty.is_float(),
                         };
                     }
-                }
-            }
             Expr::Load {
                 addr: Box::new(rewrite_expr_fields(addr, var_to_struct)),
                 bits: *bits,
@@ -562,7 +548,7 @@ fn expr_looks_float(e: &Expr, func: &IrFunction) -> bool {
         Expr::FieldAccess { is_float, .. } => *is_float,
         Expr::Var { id, .. } => {
             matches!(id, VarId::Reg(r) if is_float_reg_id(*r))
-                || func.var_types.get(id).map_or(false, |t| t.is_float())
+                || func.var_types.get(id).is_some_and(|t| t.is_float())
         }
         _ => false,
     }

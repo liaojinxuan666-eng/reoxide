@@ -306,7 +306,7 @@ fn parse_and_decompile_pe64_executable() {
     // Optional Header PE32+ at 0x98
     pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ magic
     pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint = 0x1000
-    pe[0xB0..0xB8].copy_from_slice(&0x14000_0000u64.to_le_bytes()); // ImageBase
+    pe[0xB0..0xB8].copy_from_slice(&0x0001_4000_0000_u64.to_le_bytes()); // ImageBase
     pe[0x104..0x108].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
     // Section Header ".text" at 0x98 + 0xF0 = 0x188
     let sh = 0x188;
@@ -1479,6 +1479,203 @@ int main(void) { char *d = dup_s("C2CPP"); printf("%s %zu\n", d, strlen(d)); fre
             assert_eq!(g_eng.image.source_language, SourceLanguage::Go);
         }
     }
+}
+
+#[test]
+fn malformed_binaries_fail_gracefully_without_panics() {
+    use reoxide_core::loader::BinaryImage;
+
+    // 1. Empty / tiny / unrecognized inputs.
+    assert!(BinaryImage::parse(&[]).is_err());
+    assert!(BinaryImage::parse(&[0x7f, b'E']).is_err());
+    assert!(BinaryImage::parse(&[0, 1, 2, 3, 4, 5]).is_err());
+
+    // 2. Crafted ELF64 with huge shnum / overflow shoff / bogus shentsize.
+    let mut bad_elf = vec![0u8; 64];
+    bad_elf[0..4].copy_from_slice(b"\x7fELF");
+    bad_elf[4] = 2; // ELF64
+    bad_elf[5] = 1; // LE
+    bad_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+    bad_elf[40..48].copy_from_slice(&u64::MAX.to_le_bytes()); // e_shoff overflow
+    bad_elf[58..60].copy_from_slice(&8u16.to_le_bytes()); // undersized e_shentsize
+    bad_elf[60..62].copy_from_slice(&0xFFFFu16.to_le_bytes()); // huge e_shnum
+    let img =
+        BinaryImage::parse(&bad_elf).expect("malformed section table should safely ignore bogus shdrs");
+    assert!(img.sections.is_empty());
+
+    // 3. PE with overflowing e_lfanew.
+    let mut bad_pe = vec![0u8; 0x40];
+    bad_pe[0..2].copy_from_slice(b"MZ");
+    bad_pe[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(BinaryImage::parse(&bad_pe).is_err());
+
+    // 4. Mach-O 64 with cmdsize == 0 (must not infinite-loop).
+    let mut bad_macho = vec![0u8; 48];
+    bad_macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    bad_macho[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // x86-64
+    bad_macho[16..20].copy_from_slice(&5u32.to_le_bytes()); // ncmds = 5, cmdsize = 0
+    let _ = BinaryImage::parse(&bad_macho);
+
+    // 5. Self-recursive Fat Mach-O (slice offset == 0 pointing back to itself).
+    let mut bad_fat = vec![0u8; 32];
+    bad_fat[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    bad_fat[4..8].copy_from_slice(&1u32.to_be_bytes()); // nfat = 1
+    bad_fat[8..12].copy_from_slice(&0x0100_000Cu32.to_be_bytes()); // ARM64
+    bad_fat[16..20].copy_from_slice(&0u32.to_be_bytes()); // offset = 0 (self!)
+    bad_fat[20..24].copy_from_slice(&32u32.to_be_bytes()); // size = 32
+    assert!(BinaryImage::parse(&bad_fat).is_err());
+}
+
+#[test]
+fn structuring_diamond_chain_with_panics_stays_linear() {
+    use reoxide_core::codegen::{emit_c_function, EmitOptions};
+    use reoxide_core::ir::{
+        BinOp, CmpOp, CType, Expr, IrBlock, IrFunction, IrStmt, ParamInfo, Terminator, VarId,
+    };
+    use reoxide_core::loader::Arch;
+    use reoxide_core::structuring::region::structure_function;
+    use reoxide_core::structuring::CStmt;
+
+    // Build a 30-stage chain of diamonds where every branch also has a panic/trap exit.
+    // Previously, cloning `visited` across branches caused 2^30 exponential AST blowup.
+    let n_stages = 30u64;
+    let mut func = IrFunction::new(
+        "panic_chain".into(),
+        0x1000,
+        0x2000,
+        Arch::X86_64,
+        false,
+        0x1000,
+    );
+    func.params.push(ParamInfo {
+        id: VarId::Param(0),
+        ty: CType::i32(),
+        name: Some("x".into()),
+    });
+    func.var_types.insert(VarId::Param(0), CType::i32());
+    func.var_types.insert(VarId::Temp(0), CType::i32());
+    func.ret_type = CType::i32();
+
+    for i in 0..n_stages {
+        let base = 0x1000 + i * 0x40;
+        let next = 0x1000 + (i + 1) * 0x40;
+        let left = base + 0x10;
+        let right = base + 0x20;
+        let panic_blk = base + 0x30;
+
+        func.blocks.insert(
+            base,
+            IrBlock {
+                addr: base,
+                stmts: vec![],
+                term: Terminator::Branch {
+                    cond: Expr::Compare {
+                        op: CmpOp::Eq,
+                        lhs: Box::new(Expr::var(VarId::Param(0), 32)),
+                        rhs: Box::new(Expr::int(i as i64, 32)),
+                    },
+                    true_target: left,
+                    false_target: right,
+                },
+            },
+        );
+        func.blocks.insert(
+            left,
+            IrBlock {
+                addr: left,
+                stmts: vec![IrStmt::Assign {
+                    dst: VarId::Temp(0),
+                    bits: 32,
+                    value: Expr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::var(VarId::Temp(0), 32)),
+                        rhs: Box::new(Expr::int(1, 32)),
+                        bits: 32,
+                    },
+                }],
+                term: Terminator::Jump(next),
+            },
+        );
+        func.blocks.insert(
+            right,
+            IrBlock {
+                addr: right,
+                stmts: vec![],
+                term: Terminator::Branch {
+                    cond: Expr::Compare {
+                        op: CmpOp::SLt,
+                        lhs: Box::new(Expr::var(VarId::Param(0), 32)),
+                        rhs: Box::new(Expr::int(0, 32)),
+                    },
+                    true_target: panic_blk,
+                    false_target: next,
+                },
+            },
+        );
+        func.blocks.insert(
+            panic_blk,
+            IrBlock {
+                addr: panic_blk,
+                stmts: vec![],
+                term: Terminator::Unreachable,
+            },
+        );
+    }
+    let exit_addr = 0x1000 + n_stages * 0x40;
+    func.blocks.insert(
+        exit_addr,
+        IrBlock {
+            addr: exit_addr,
+            stmts: vec![],
+            term: Terminator::Return(Some(Expr::var(VarId::Temp(0), 32))),
+        },
+    );
+
+    let t0 = std::time::Instant::now();
+    let ast = structure_function(&func);
+    let code = emit_c_function(&func, &ast, &EmitOptions::default());
+    let elapsed = t0.elapsed();
+
+    fn count_stmts(stmts: &[CStmt]) -> usize {
+        let mut n = stmts.len();
+        for s in stmts {
+            match s {
+                CStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    n += count_stmts(then_body) + count_stmts(else_body);
+                }
+                CStmt::While { body, .. }
+                | CStmt::DoWhile { body, .. }
+                | CStmt::For { body, .. } => {
+                    n += count_stmts(body);
+                }
+                CStmt::Switch { cases, default, .. } => {
+                    for (_, b) in cases {
+                        n += count_stmts(b);
+                    }
+                    if let Some(d) = default {
+                        n += count_stmts(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+        n
+    }
+
+    let total_nodes = count_stmts(&ast);
+    assert!(
+        total_nodes < 200,
+        "AST should remain O(V) linear (got {total_nodes} nodes)"
+    );
+    assert!(
+        elapsed.as_millis() < 500,
+        "structuring + codegen should finish well under 500ms (took {elapsed:?})"
+    );
+    assert!(code.contains("int panic_chain("), "{code}");
 }
 
 

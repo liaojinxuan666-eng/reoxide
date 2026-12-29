@@ -204,13 +204,10 @@ struct Token<'a> {
     next: Option<u8>,
 }
 
-/// Lexes C source into identifier tokens, skipping comments, string literals and char literals.
-/// Each token records its brace/paren nesting, whether it appears on the RHS of a file-scope
-/// initializer, whether it is a struct/union member access (`.x` or `->x`), and the first
-/// non-whitespace byte following it.
-fn scan_identifiers(code: &str) -> Vec<Token<'_>> {
+/// Streams C/C++ identifier tokens from `code`, skipping comments, string literals and char literals,
+/// invoking `on_token` for each identifier without allocating a token vector.
+fn visit_identifiers<'a>(code: &'a str, mut on_token: impl FnMut(Token<'a>)) {
     let bytes = code.as_bytes();
-    let mut tokens = Vec::new();
     let mut depth = 0usize;
     let mut paren_depth = 0usize;
     let mut after_top_eq = false;
@@ -321,7 +318,7 @@ fn scan_identifiers(code: &str) -> Vec<Token<'_>> {
                 }
                 let is_member_access =
                     prev1 == Some(b'.') || (prev2 == Some(b'-') && prev1 == Some(b'>'));
-                tokens.push(Token {
+                on_token(Token {
                     ident: &code[start..i],
                     depth,
                     paren_depth,
@@ -339,7 +336,6 @@ fn scan_identifiers(code: &str) -> Vec<Token<'_>> {
             }
         }
     }
-    tokens
 }
 
 /// Infers the set of standard headers required by the given decompiled C source, in canonical order.
@@ -385,12 +381,14 @@ pub fn infer_includes_for_lang(
     lang: crate::demangle::TargetLanguage,
     extra_defined: &HashSet<&str>,
 ) -> Vec<&'static str> {
-    let tokens = scan_identifiers(code);
-
     // Names declared/defined at file scope by the decompiled code itself (functions, globals,
     // typedefs). These shadow library names and must never pull in a conflicting header.
     let mut defined: HashSet<&str> = extra_defined.iter().copied().collect();
-    for t in &tokens {
+    // Only buffer tokens that actually match a known stdlib function or type/macro name.
+    let mut candidates: Vec<(&str, &'static str)> = Vec::new();
+    let mut seen_candidates: HashSet<(&str, &'static str)> = HashSet::new();
+
+    visit_identifiers(code, |t| {
         if t.depth == 0
             && t.paren_depth == 0
             && !t.after_top_eq
@@ -398,27 +396,35 @@ pub fn infer_includes_for_lang(
         {
             defined.insert(t.ident);
         }
-    }
-
-    let mut needed: BTreeSet<&'static str> = BTreeSet::new();
-    let mut needs_strict_stddef = false;
-    for t in &tokens {
-        if t.is_member_access || defined.contains(t.ident) {
-            continue;
+        if t.is_member_access {
+            return;
         }
         if t.next == Some(b'(')
             && t.depth > 0
             && let Some(h) = header_for_function(t.ident)
         {
-            needed.insert(h);
+            if seen_candidates.insert((t.ident, h)) {
+                candidates.push((t.ident, h));
+            }
+            return;
+        }
+        if let Some(h) = header_for_identifier(t.ident)
+            && seen_candidates.insert((t.ident, h))
+        {
+            candidates.push((t.ident, h));
+        }
+    });
+
+    let mut needed: BTreeSet<&'static str> = BTreeSet::new();
+    let mut needs_strict_stddef = false;
+    for (ident, h) in candidates {
+        if defined.contains(ident) {
             continue;
         }
-        if let Some(h) = header_for_identifier(t.ident) {
-            if h == "stddef.h" && !matches!(t.ident, "size_t" | "NULL") {
-                needs_strict_stddef = true;
-            }
-            needed.insert(h);
+        if h == "stddef.h" && !matches!(ident, "size_t" | "NULL") {
+            needs_strict_stddef = true;
         }
+        needed.insert(h);
     }
 
     if !needs_strict_stddef && DEFINES_SIZE_T_AND_NULL.iter().any(|h| needed.contains(h)) {

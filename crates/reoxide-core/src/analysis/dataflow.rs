@@ -202,8 +202,7 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                     rhs: c1_e,
                     ..
                 } = &lhs
-                {
-                    if let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
+                    && let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
                         return simplify_binary(
                             BinOp::Add,
                             (**inner).clone(),
@@ -211,15 +210,13 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                             bits,
                         );
                     }
-                }
                 if let Expr::Binary {
                     op: BinOp::Sub,
                     lhs: inner,
                     rhs: c1_e,
                     ..
                 } = &lhs
-                {
-                    if let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
+                    && let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
                         return simplify_binary(
                             BinOp::Add,
                             (**inner).clone(),
@@ -227,7 +224,6 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                             bits,
                         );
                     }
-                }
             }
             BinOp::Sub => {
                 if *c == 0 {
@@ -242,8 +238,7 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                     rhs: c1_e,
                     ..
                 } = &lhs
-                {
-                    if let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
+                    && let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
                         return simplify_binary(
                             BinOp::Add,
                             (**inner).clone(),
@@ -251,15 +246,13 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                             bits,
                         );
                     }
-                }
                 if let Expr::Binary {
                     op: BinOp::Sub,
                     lhs: inner,
                     rhs: c1_e,
                     ..
                 } = &lhs
-                {
-                    if let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
+                    && let Expr::IntLit { value: c1, .. } = c1_e.as_ref() {
                         return simplify_binary(
                             BinOp::Sub,
                             (**inner).clone(),
@@ -267,7 +260,6 @@ fn simplify_binary(op: BinOp, lhs: Expr, rhs: Expr, bits: u8) -> Expr {
                             bits,
                         );
                     }
-                }
             }
             BinOp::Mul => {
                 if *c == 0 {
@@ -365,15 +357,13 @@ fn simplify_compare(op: CmpOp, lhs: Expr, rhs: Expr) -> Expr {
         },
         Expr::IntLit { value, .. },
     ) = (&lhs, &rhs)
-    {
-        if (*is_sext || *value >= 0) && *value >= i32::MIN as i64 && *value <= i32::MAX as i64 {
+        && (*is_sext || *value >= 0) && *value >= i32::MIN as i64 && *value <= i32::MAX as i64 {
             return Expr::Compare {
                 op,
                 lhs: inner.clone(),
                 rhs: Box::new(Expr::int(*value, inner.bits())),
             };
         }
-    }
 
     // Strip redundant matching casts on both sides: `(int)a == (int)b` -> `a == b`
     if let (
@@ -388,19 +378,17 @@ fn simplify_compare(op: CmpOp, lhs: Expr, rhs: Expr) -> Expr {
             is_sext: sb,
         },
     ) = (&lhs, &rhs)
-    {
-        if ta == tb && sa == sb && a.bits() == b.bits() {
+        && ta == tb && sa == sb && a.bits() == b.bits() {
             return Expr::Compare {
                 op,
                 lhs: a.clone(),
                 rhs: b.clone(),
             };
         }
-    }
 
     // `(x - y) == 0` -> `x == y`, `(x - y) != 0` -> `x != y`
-    if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-        if let (
+    if matches!(op, CmpOp::Eq | CmpOp::Ne)
+        && let (
             Expr::Binary {
                 op: BinOp::Sub,
                 lhs: a,
@@ -416,7 +404,6 @@ fn simplify_compare(op: CmpOp, lhs: Expr, rhs: Expr) -> Expr {
                 rhs: b.clone(),
             };
         }
-    }
 
     // GCC/Clang `-O1` often emits `x < 1` instead of `x <= 0` when checking signed `<= 0`
     // (keep as-is unless `n < 1` is cleaner as `n <= 0` — actually `n <= 0` is way more idiomatic!)
@@ -447,10 +434,11 @@ fn simplify_compare(op: CmpOp, lhs: Expr, rhs: Expr) -> Expr {
 /// Performs intra-block forward copy & expression propagation, folding single-use
 /// and simple register temporaries directly into their consumers.
 pub fn propagate_within_blocks(func: &mut IrFunction) {
-    let live_out = compute_liveness(func).1;
+    let liveness = compute_liveness_fast(func);
+    let mut scratch: Vec<VarId> = Vec::with_capacity(16);
 
     for (&baddr, blk) in func.blocks.iter_mut() {
-        let blk_live_out = live_out.get(&baddr);
+        let blk_idx = liveness.block_idx(baddr);
         let mut env: HashMap<VarId, Expr> = HashMap::new();
         let stmt_len = blk.stmts.len();
 
@@ -458,7 +446,9 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
             // Apply current environment to statement `idx`.
             match &mut blk.stmts[idx] {
                 IrStmt::Assign { dst, value, .. } => {
-                    *value = simplify_expr(&apply_env(value, &env));
+                    if !env.is_empty() {
+                        *value = simplify_expr(&apply_env(value, &env));
+                    }
 
                     let dst_id = *dst;
                     let val_clone = value.clone();
@@ -467,7 +457,7 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
 
                     // Count uses of THIS SPECIFIC DEFINITION (until next redef of `dst_id`)!
                     let (uses_of_def, escapes_block, crossed_store) =
-                        analyze_def_lifetime(blk, idx + 1, dst_id, blk_live_out);
+                        analyze_def_lifetime(blk, idx + 1, dst_id, &liveness, blk_idx, &mut scratch);
 
                     let is_reg_or_temp = matches!(dst_id, VarId::Reg(_) | VarId::Temp(_));
                     let is_single_use_call_push = matches!(dst_id, VarId::Stack(_))
@@ -475,7 +465,7 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
                         && !escapes_block
                         && !crossed_store
                         && matches!(val_clone, Expr::Var { .. } | Expr::IntLit { .. })
-                        && next_use_is_call_arg(blk, idx + 1, dst_id);
+                        && next_use_is_call_arg(blk, idx + 1, dst_id, &mut scratch);
                     let safe_mem = !val_clone.reads_memory() || !crossed_store;
                     let simple_val = val_clone.complexity() <= 4 && !val_clone.reads_memory();
                     let foldable = is_single_use_call_push
@@ -499,16 +489,20 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
                     }
                 }
                 IrStmt::Store { addr, value, .. } => {
-                    *addr = simplify_expr(&apply_env(addr, &env));
-                    *value = simplify_expr(&apply_env(value, &env));
+                    if !env.is_empty() {
+                        *addr = simplify_expr(&apply_env(addr, &env));
+                        *value = simplify_expr(&apply_env(value, &env));
+                    }
                     env.retain(|_, v| !v.reads_memory());
                 }
                 IrStmt::ArrayStore {
                     base, index, value, ..
                 } => {
-                    *base = simplify_expr(&apply_env(base, &env));
-                    *index = simplify_expr(&apply_env(index, &env));
-                    *value = simplify_expr(&apply_env(value, &env));
+                    if !env.is_empty() {
+                        *base = simplify_expr(&apply_env(base, &env));
+                        *index = simplify_expr(&apply_env(index, &env));
+                        *value = simplify_expr(&apply_env(value, &env));
+                    }
                     env.retain(|_, v| !v.reads_memory());
                 }
                 IrStmt::CallStmt {
@@ -516,11 +510,13 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
                     args,
                     ret_dst,
                 } => {
-                    if let CallTarget::Indirect(e) = target {
-                        **e = simplify_expr(&apply_env(e, &env));
-                    }
-                    for a in args.iter_mut() {
-                        *a = simplify_expr(&apply_env(a, &env));
+                    if !env.is_empty() {
+                        if let CallTarget::Indirect(e) = target {
+                            **e = simplify_expr(&apply_env(e, &env));
+                        }
+                        for a in args.iter_mut() {
+                            *a = simplify_expr(&apply_env(a, &env));
+                        }
                     }
                     env.retain(|k, v| !matches!(k, VarId::Reg(_)) && !v.reads_memory());
                     if let Some((dst, _)) = ret_dst {
@@ -532,17 +528,19 @@ pub fn propagate_within_blocks(func: &mut IrFunction) {
             }
         }
 
-        match &mut blk.term {
-            Terminator::Branch { cond, .. } => {
-                *cond = simplify_expr(&apply_env(cond, &env));
+        if !env.is_empty() {
+            match &mut blk.term {
+                Terminator::Branch { cond, .. } => {
+                    *cond = simplify_expr(&apply_env(cond, &env));
+                }
+                Terminator::Switch { expr, .. } | Terminator::IndirectJump(expr) => {
+                    *expr = simplify_expr(&apply_env(expr, &env));
+                }
+                Terminator::Return(Some(e)) => {
+                    *e = simplify_expr(&apply_env(e, &env));
+                }
+                _ => {}
             }
-            Terminator::Switch { expr, .. } | Terminator::IndirectJump(expr) => {
-                *expr = simplify_expr(&apply_env(expr, &env));
-            }
-            Terminator::Return(Some(e)) => {
-                *e = simplify_expr(&apply_env(e, &env));
-            }
-            _ => {}
         }
     }
 }
@@ -553,16 +551,18 @@ fn analyze_def_lifetime(
     blk: &crate::ir::IrBlock,
     start_idx: usize,
     var: VarId,
-    blk_live_out: Option<&BTreeSet<VarId>>,
+    liveness: &BitLiveness,
+    blk_idx: Option<usize>,
+    scratch: &mut Vec<VarId>,
 ) -> (usize, bool, bool) {
     let mut uses = 0usize;
     let mut crossed_store = false;
     let mut saw_store = false;
 
     for st in &blk.stmts[start_idx..] {
-        let mut r = Vec::new();
-        collect_stmt_vars(st, &mut r);
-        let c = r.iter().filter(|&&v| v == var).count();
+        scratch.clear();
+        collect_stmt_vars(st, scratch);
+        let c = scratch.iter().filter(|&&v| v == var).count();
         if c > 0 {
             uses += c;
             if saw_store {
@@ -586,34 +586,39 @@ fn analyze_def_lifetime(
         }
     }
 
-    let mut tr = BTreeSet::new();
-    collect_term_vars(&blk.term, &mut tr);
-    if tr.contains(&var) {
+    scratch.clear();
+    collect_term_vars_vec(&blk.term, scratch);
+    if scratch.contains(&var) {
         uses += 1;
         if saw_store {
             crossed_store = true;
         }
     }
-    let escapes = blk_live_out.map_or(false, |s| s.contains(&var));
+    let escapes = blk_idx.is_some_and(|bi| liveness.is_live_out(bi, var));
     (uses, escapes, crossed_store)
 }
 
-fn next_use_is_call_arg(blk: &crate::ir::IrBlock, start_idx: usize, var: VarId) -> bool {
+fn next_use_is_call_arg(
+    blk: &crate::ir::IrBlock,
+    start_idx: usize,
+    var: VarId,
+    scratch: &mut Vec<VarId>,
+) -> bool {
     for st in &blk.stmts[start_idx..] {
-        if let IrStmt::CallStmt { args, .. } = st {
-            if args.iter().any(|a| a.references_var(var)) {
-                return true;
-            }
+        if let IrStmt::CallStmt { args, .. } = st
+            && args.iter().any(|a| a.references_var(var))
+        {
+            return true;
         }
-        let mut r = Vec::new();
-        collect_stmt_vars(st, &mut r);
-        if r.contains(&var) {
+        scratch.clear();
+        collect_stmt_vars(st, scratch);
+        if scratch.contains(&var) {
             return false;
         }
-        if let IrStmt::Assign { dst, .. } = st {
-            if *dst == var {
-                return false;
-            }
+        if let IrStmt::Assign { dst, .. } = st
+            && *dst == var
+        {
+            return false;
         }
     }
     false
@@ -621,10 +626,11 @@ fn next_use_is_call_arg(blk: &crate::ir::IrBlock, start_idx: usize, var: VarId) 
 
 /// Inlines `tmp = call(...)` directly into `dst = tmp` or `return tmp` when `tmp` is dead after.
 pub fn inline_single_use_calls(func: &mut IrFunction) {
-    let (_, live_out) = compute_liveness(func);
+    let liveness = compute_liveness_fast(func);
+    let mut scratch: Vec<VarId> = Vec::with_capacity(16);
 
     for (&baddr, blk) in func.blocks.iter_mut() {
-        let blk_live_out = live_out.get(&baddr);
+        let blk_idx = liveness.block_idx(baddr);
         let mut i = 0;
         while i < blk.stmts.len() {
             let call_info = if let IrStmt::CallStmt {
@@ -641,7 +647,7 @@ pub fn inline_single_use_calls(func: &mut IrFunction) {
             if let Some((target, args, rv, rb)) = call_info {
                 // Case A: next statement is `dst = ret_var` (or uses `ret_var` once) and `ret_var` is unused later.
                 if i + 1 < blk.stmts.len()
-                    && !is_var_used_after_idx(blk, i + 2, rv, blk_live_out)
+                    && !is_var_used_after_idx(blk, i + 2, rv, &liveness, blk_idx, &mut scratch)
                 {
                     let call_expr = Expr::Call {
                         target: target.clone(),
@@ -666,31 +672,31 @@ pub fn inline_single_use_calls(func: &mut IrFunction) {
                             blk.stmts.remove(i);
                             folded = true;
                         }
-                    } else if let IrStmt::Assign { dst, value, .. } = &mut blk.stmts[i + 1] {
-                        if *dst != rv && count_var_in_expr(value, rv) == 1 {
-                            *value = value.substitute(rv, &call_expr);
-                            blk.stmts.remove(i);
-                            folded = true;
-                        }
+                    } else if let IrStmt::Assign { dst, value, .. } = &mut blk.stmts[i + 1]
+                        && *dst != rv
+                        && count_var_in_expr(value, rv, &mut scratch) == 1
+                    {
+                        *value = value.substitute(rv, &call_expr);
+                        blk.stmts.remove(i);
+                        folded = true;
                     }
                     if folded {
                         continue;
                     }
                 }
                 // Case B: last statement before `return ret_var`!
-                if i + 1 == blk.stmts.len() {
-                    if let Terminator::Return(Some(ret_e)) = &mut blk.term {
-                        if count_var_in_expr(ret_e, rv) == 1 {
-                            let call_expr = Expr::Call {
-                                target,
-                                args,
-                                ret_bits: rb,
-                            };
-                            *ret_e = ret_e.substitute(rv, &call_expr);
-                            blk.stmts.remove(i);
-                            continue;
-                        }
-                    }
+                if i + 1 == blk.stmts.len()
+                    && let Terminator::Return(Some(ret_e)) = &mut blk.term
+                    && count_var_in_expr(ret_e, rv, &mut scratch) == 1
+                {
+                    let call_expr = Expr::Call {
+                        target,
+                        args,
+                        ret_bits: rb,
+                    };
+                    *ret_e = ret_e.substitute(rv, &call_expr);
+                    blk.stmts.remove(i);
+                    continue;
                 }
             }
             i += 1;
@@ -700,14 +706,20 @@ pub fn inline_single_use_calls(func: &mut IrFunction) {
 
 /// Eliminates dead assignments and drops unused call return targets via exact cross-block liveness.
 pub fn eliminate_dead_code(func: &mut IrFunction) -> bool {
-    let (_, live_out) = compute_liveness(func);
+    let liveness = compute_liveness_fast(func);
     let addr_taken_offs = crate::analysis::stack::find_addr_taken_stack_offsets(func);
     let min_taken_off = addr_taken_offs.iter().copied().min();
     let mut removed_any = false;
+    let mut scratch: Vec<VarId> = Vec::with_capacity(16);
+    let mut live_bits: Vec<u64> = vec![0; liveness.words];
 
     for (&baddr, blk) in func.blocks.iter_mut() {
-        let mut live: BTreeSet<VarId> = live_out.get(&baddr).cloned().unwrap_or_default();
-        collect_term_vars(&blk.term, &mut live);
+        liveness.copy_live_out(baddr, &mut live_bits);
+        scratch.clear();
+        collect_term_vars_vec(&blk.term, &mut scratch);
+        for &v in &scratch {
+            liveness.set_bit(&mut live_bits, v);
+        }
 
         let mut keep = vec![true; blk.stmts.len()];
         for idx in (0..blk.stmts.len()).rev() {
@@ -717,26 +729,31 @@ pub fn eliminate_dead_code(func: &mut IrFunction) -> bool {
                 }
                 IrStmt::Assign { dst, value, .. } => {
                     // Self-copy `x = x` is dead!
-                    if let Expr::Var { id, .. } = value {
-                        if id == dst {
-                            keep[idx] = false;
-                            removed_any = true;
-                            continue;
-                        }
+                    if let Expr::Var { id, .. } = value
+                        && id == dst
+                    {
+                        keep[idx] = false;
+                        removed_any = true;
+                        continue;
                     }
                     // Preserve writes to stack slots that may be aliased by an `&stack_slot` array/struct pointer!
                     let may_be_aliased_stack = match (*dst, min_taken_off) {
                         (VarId::Stack(off), Some(min_off)) => off >= min_off && off < 0,
                         _ => false,
                     };
-                    if !live.contains(dst) && !may_be_aliased_stack && !value.has_side_effects() {
+                    if !liveness.test_bit(&live_bits, *dst)
+                        && !may_be_aliased_stack
+                        && !value.has_side_effects()
+                    {
                         keep[idx] = false;
                         removed_any = true;
                     } else {
-                        live.remove(dst);
-                        let mut r = Vec::new();
-                        value.collect_vars(&mut r);
-                        live.extend(r);
+                        liveness.clear_bit(&mut live_bits, *dst);
+                        scratch.clear();
+                        value.collect_vars(&mut scratch);
+                        for &v in &scratch {
+                            liveness.set_bit(&mut live_bits, v);
+                        }
                     }
                 }
                 IrStmt::CallStmt {
@@ -748,45 +765,51 @@ pub fn eliminate_dead_code(func: &mut IrFunction) -> bool {
                         let is_void_stdlib = matches!(
                             target,
                             CallTarget::Direct { name: Some(n), .. }
-                                if lookup_stdlib_signature(n).map(|s| s.ret == CType::Void).unwrap_or(false)
+                                if lookup_stdlib_signature(n).is_some_and(|s| s.ret == CType::Void)
                         );
-                        if !live.contains(&dst) || is_void_stdlib {
+                        if !liveness.test_bit(&live_bits, dst) || is_void_stdlib {
                             *ret_dst = None;
                         } else {
-                            live.remove(&dst);
+                            liveness.clear_bit(&mut live_bits, dst);
                         }
                     }
+                    scratch.clear();
                     if let CallTarget::Indirect(e) = target {
-                        let mut r = Vec::new();
-                        e.collect_vars(&mut r);
-                        live.extend(r);
+                        e.collect_vars(&mut scratch);
                     }
                     for a in args {
-                        let mut r = Vec::new();
-                        a.collect_vars(&mut r);
-                        live.extend(r);
+                        a.collect_vars(&mut scratch);
+                    }
+                    for &v in &scratch {
+                        liveness.set_bit(&mut live_bits, v);
                     }
                 }
                 IrStmt::Store { addr, value, .. } => {
-                    let mut r = Vec::new();
-                    addr.collect_vars(&mut r);
-                    value.collect_vars(&mut r);
-                    live.extend(r);
+                    scratch.clear();
+                    addr.collect_vars(&mut scratch);
+                    value.collect_vars(&mut scratch);
+                    for &v in &scratch {
+                        liveness.set_bit(&mut live_bits, v);
+                    }
                 }
                 IrStmt::ArrayStore {
                     base, index, value, ..
                 } => {
-                    let mut r = Vec::new();
-                    base.collect_vars(&mut r);
-                    index.collect_vars(&mut r);
-                    value.collect_vars(&mut r);
-                    live.extend(r);
+                    scratch.clear();
+                    base.collect_vars(&mut scratch);
+                    index.collect_vars(&mut scratch);
+                    value.collect_vars(&mut scratch);
+                    for &v in &scratch {
+                        liveness.set_bit(&mut live_bits, v);
+                    }
                 }
                 IrStmt::FieldStore { base, value, .. } => {
-                    let mut r = Vec::new();
-                    base.collect_vars(&mut r);
-                    value.collect_vars(&mut r);
-                    live.extend(r);
+                    scratch.clear();
+                    base.collect_vars(&mut scratch);
+                    value.collect_vars(&mut scratch);
+                    for &v in &scratch {
+                        liveness.set_bit(&mut live_bits, v);
+                    }
                 }
                 IrStmt::SetFlags { .. } => {
                     keep[idx] = false;
@@ -806,79 +829,253 @@ pub fn eliminate_dead_code(func: &mut IrFunction) -> bool {
     removed_any
 }
 
-/// Computes exact `(live_in, live_out)` sets per basic block.
-pub fn compute_liveness(
-    func: &IrFunction,
-) -> (BTreeMap<u64, BTreeSet<VarId>>, BTreeMap<u64, BTreeSet<VarId>>) {
-    let abi = abi_for(func.arch, func.is_windows_abi);
-    let mut use_sets: BTreeMap<u64, BTreeSet<VarId>> = BTreeMap::new();
-    let mut def_sets: BTreeMap<u64, BTreeSet<VarId>> = BTreeMap::new();
+/// Compact bitset-backed cross-block liveness result (`O(words)` per block union).
+struct BitLiveness {
+    block_addrs: Vec<u64>,
+    addr_to_idx: HashMap<u64, usize>,
+    vars: Vec<VarId>,
+    var_to_id: HashMap<VarId, usize>,
+    words: usize,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+}
 
-    for (&addr, blk) in &func.blocks {
-        let mut uses = BTreeSet::new();
-        let mut defs = BTreeSet::new();
+impl BitLiveness {
+    #[inline]
+    fn block_idx(&self, baddr: u64) -> Option<usize> {
+        self.addr_to_idx.get(&baddr).copied()
+    }
+
+    #[inline]
+    fn is_live_out(&self, blk_idx: usize, var: VarId) -> bool {
+        let Some(&vid) = self.var_to_id.get(&var) else {
+            return false;
+        };
+        let off = blk_idx * self.words + (vid >> 6);
+        (self.live_out[off] & (1u64 << (vid & 63))) != 0
+    }
+
+    #[inline]
+    fn copy_live_out(&self, baddr: u64, dst: &mut [u64]) {
+        if let Some(&bi) = self.addr_to_idx.get(&baddr) {
+            let start = bi * self.words;
+            dst.copy_from_slice(&self.live_out[start..start + self.words]);
+        } else {
+            dst.fill(0);
+        }
+    }
+
+    #[inline]
+    fn test_bit(&self, bits: &[u64], var: VarId) -> bool {
+        let Some(&vid) = self.var_to_id.get(&var) else {
+            return false;
+        };
+        (bits[vid >> 6] & (1u64 << (vid & 63))) != 0
+    }
+
+    #[inline]
+    fn set_bit(&self, bits: &mut [u64], var: VarId) {
+        if let Some(&vid) = self.var_to_id.get(&var) {
+            bits[vid >> 6] |= 1u64 << (vid & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_bit(&self, bits: &mut [u64], var: VarId) {
+        if let Some(&vid) = self.var_to_id.get(&var) {
+            bits[vid >> 6] &= !(1u64 << (vid & 63));
+        }
+    }
+}
+
+fn compute_liveness_fast(func: &IrFunction) -> BitLiveness {
+    let abi = abi_for(func.arch, func.is_windows_abi);
+    let n_blocks = func.blocks.len();
+    let mut block_addrs = Vec::with_capacity(n_blocks);
+    let mut addr_to_idx: HashMap<u64, usize> = HashMap::with_capacity(n_blocks);
+    for (i, &addr) in func.blocks.keys().enumerate() {
+        block_addrs.push(addr);
+        addr_to_idx.insert(addr, i);
+    }
+
+    // Intern all referenced and defined variables into dense integer IDs.
+    let mut vars: Vec<VarId> = Vec::with_capacity(64);
+    let mut var_to_id: HashMap<VarId, usize> = HashMap::with_capacity(64);
+    let mut intern = |v: VarId| -> usize {
+        if let Some(&id) = var_to_id.get(&v) {
+            id
+        } else {
+            let id = vars.len();
+            vars.push(v);
+            var_to_id.insert(v, id);
+            id
+        }
+    };
+
+    for &cr in abi.caller_saved {
+        intern(VarId::Reg(cr));
+    }
+
+    let mut scratch: Vec<VarId> = Vec::with_capacity(16);
+    // First pass: collect every VarId appearing anywhere in the function.
+    for blk in func.blocks.values() {
         for st in &blk.stmts {
-            let mut r = Vec::new();
-            collect_stmt_vars(st, &mut r);
-            for v in r {
-                if !defs.contains(&v) {
-                    uses.insert(v);
+            scratch.clear();
+            collect_stmt_vars(st, &mut scratch);
+            for &v in &scratch {
+                intern(v);
+            }
+            match st {
+                IrStmt::Assign { dst, .. } => {
+                    intern(*dst);
+                }
+                IrStmt::CallStmt {
+                    ret_dst: Some((d, _)),
+                    ..
+                } => {
+                    intern(*d);
+                }
+                _ => {}
+            }
+        }
+        scratch.clear();
+        collect_term_vars_vec(&blk.term, &mut scratch);
+        for &v in &scratch {
+            intern(v);
+        }
+    }
+
+    let words = vars.len().div_ceil(64).max(1);
+    let mut caller_saved_mask = vec![0u64; words];
+    for &cr in abi.caller_saved {
+        if let Some(&vid) = var_to_id.get(&VarId::Reg(cr)) {
+            caller_saved_mask[vid >> 6] |= 1u64 << (vid & 63);
+        }
+    }
+
+    let total_words = n_blocks * words;
+    let mut use_bits = vec![0u64; total_words];
+    let mut def_bits = vec![0u64; total_words];
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
+
+    for (bi, &addr) in block_addrs.iter().enumerate() {
+        let blk = &func.blocks[&addr];
+        let base = bi * words;
+        for st in &blk.stmts {
+            scratch.clear();
+            collect_stmt_vars(st, &mut scratch);
+            for &v in &scratch {
+                let vid = var_to_id[&v];
+                let w = vid >> 6;
+                let mask = 1u64 << (vid & 63);
+                if (def_bits[base + w] & mask) == 0 {
+                    use_bits[base + w] |= mask;
                 }
             }
             match st {
                 IrStmt::Assign { dst, .. } => {
-                    defs.insert(*dst);
+                    let vid = var_to_id[dst];
+                    def_bits[base + (vid >> 6)] |= 1u64 << (vid & 63);
                 }
                 IrStmt::CallStmt { ret_dst, .. } => {
                     if let Some((d, _)) = ret_dst {
-                        defs.insert(*d);
+                        let vid = var_to_id[d];
+                        def_bits[base + (vid >> 6)] |= 1u64 << (vid & 63);
                     }
-                    for &cr in abi.caller_saved {
-                        defs.insert(VarId::Reg(cr));
+                    for w in 0..words {
+                        def_bits[base + w] |= caller_saved_mask[w];
                     }
                 }
                 _ => {}
             }
         }
-        let mut tr = BTreeSet::new();
-        collect_term_vars(&blk.term, &mut tr);
-        for v in tr {
-            if !defs.contains(&v) {
-                uses.insert(v);
+        scratch.clear();
+        collect_term_vars_vec(&blk.term, &mut scratch);
+        for &v in &scratch {
+            let vid = var_to_id[&v];
+            let w = vid >> 6;
+            let mask = 1u64 << (vid & 63);
+            if (def_bits[base + w] & mask) == 0 {
+                use_bits[base + w] |= mask;
             }
         }
-        use_sets.insert(addr, uses);
-        def_sets.insert(addr, defs);
+        let s_list = blk
+            .term
+            .successors()
+            .into_iter()
+            .filter_map(|s| addr_to_idx.get(&s).copied())
+            .collect();
+        succs.push(s_list);
     }
 
-    let mut live_in: BTreeMap<u64, BTreeSet<VarId>> = BTreeMap::new();
-    let mut live_out: BTreeMap<u64, BTreeSet<VarId>> = BTreeMap::new();
+    let mut live_in = vec![0u64; total_words];
+    let mut live_out = vec![0u64; total_words];
+    let mut tmp_out = vec![0u64; words];
 
+    // Bitwise fixed-point iteration in reverse block order (zero allocations in loop).
     let mut changed = true;
     while changed {
         changed = false;
-        for (&addr, blk) in func.blocks.iter().rev() {
-            let mut out = BTreeSet::new();
-            for s in blk.term.successors() {
-                if let Some(s_in) = live_in.get(&s) {
-                    out.extend(s_in.iter().copied());
+        for bi in (0..n_blocks).rev() {
+            tmp_out.fill(0);
+            for &si in &succs[bi] {
+                let s_base = si * words;
+                for w in 0..words {
+                    tmp_out[w] |= live_in[s_base + w];
                 }
             }
-            let defs = &def_sets[&addr];
-            let mut new_in = use_sets[&addr].clone();
-            for &v in &out {
-                if !defs.contains(&v) {
-                    new_in.insert(v);
+            let base = bi * words;
+            for w in 0..words {
+                let out_w = tmp_out[w];
+                let new_in_w = use_bits[base + w] | (out_w & !def_bits[base + w]);
+                if live_out[base + w] != out_w || live_in[base + w] != new_in_w {
+                    live_out[base + w] = out_w;
+                    live_in[base + w] = new_in_w;
+                    changed = true;
                 }
-            }
-            if live_out.get(&addr) != Some(&out) || live_in.get(&addr) != Some(&new_in) {
-                live_out.insert(addr, out);
-                live_in.insert(addr, new_in);
-                changed = true;
             }
         }
     }
 
+    BitLiveness {
+        block_addrs,
+        addr_to_idx,
+        vars,
+        var_to_id,
+        words,
+        live_in,
+        live_out,
+    }
+}
+
+/// Computes exact `(live_in, live_out)` sets per basic block.
+pub fn compute_liveness(
+    func: &IrFunction,
+) -> (BTreeMap<u64, BTreeSet<VarId>>, BTreeMap<u64, BTreeSet<VarId>>) {
+    let bl = compute_liveness_fast(func);
+    let mut live_in = BTreeMap::new();
+    let mut live_out = BTreeMap::new();
+    for (bi, &addr) in bl.block_addrs.iter().enumerate() {
+        let base = bi * bl.words;
+        let mut in_set = BTreeSet::new();
+        let mut out_set = BTreeSet::new();
+        for w in 0..bl.words {
+            let mut wi = bl.live_in[base + w];
+            while wi != 0 {
+                let bit = wi.trailing_zeros() as usize;
+                in_set.insert(bl.vars[(w << 6) + bit]);
+                wi &= wi - 1;
+            }
+            let mut wo = bl.live_out[base + w];
+            while wo != 0 {
+                let bit = wo.trailing_zeros() as usize;
+                out_set.insert(bl.vars[(w << 6) + bit]);
+                wo &= wo - 1;
+            }
+        }
+        live_in.insert(addr, in_set);
+        live_out.insert(addr, out_set);
+    }
     (live_in, live_out)
 }
 
@@ -889,12 +1086,12 @@ pub fn collapse_empty_trampolines(func: &mut IrFunction) {
         if addr == func.entry {
             continue;
         }
-        if blk.stmts.is_empty() {
-            if let Terminator::Jump(target) = blk.term {
-                if target != addr && func.blocks.contains_key(&target) {
-                    redirects.insert(addr, target);
-                }
-            }
+        if blk.stmts.is_empty()
+            && let Terminator::Jump(target) = blk.term
+            && target != addr
+            && func.blocks.contains_key(&target)
+        {
+            redirects.insert(addr, target);
         }
     }
     if redirects.is_empty() {
@@ -1009,7 +1206,6 @@ fn apply_env(expr: &Expr, env: &HashMap<VarId, Expr>) -> Expr {
     }
 }
 
-
 fn collect_stmt_vars(st: &IrStmt, out: &mut Vec<VarId>) {
     match st {
         IrStmt::Assign { value, .. } => value.collect_vars(out),
@@ -1044,51 +1240,50 @@ fn collect_stmt_vars(st: &IrStmt, out: &mut Vec<VarId>) {
     }
 }
 
-fn collect_term_vars(term: &Terminator, out: &mut BTreeSet<VarId>) {
-    let mut v = Vec::new();
+fn collect_term_vars_vec(term: &Terminator, out: &mut Vec<VarId>) {
     match term {
-        Terminator::Branch { cond, .. } => cond.collect_vars(&mut v),
+        Terminator::Branch { cond, .. } => cond.collect_vars(out),
         Terminator::Switch { expr, .. } | Terminator::IndirectJump(expr) => {
-            expr.collect_vars(&mut v);
+            expr.collect_vars(out);
         }
-        Terminator::Return(Some(e)) => e.collect_vars(&mut v),
+        Terminator::Return(Some(e)) => e.collect_vars(out),
         _ => {}
     }
-    out.extend(v);
 }
 
 fn is_var_used_after_idx(
     blk: &crate::ir::IrBlock,
     start_idx: usize,
     var: VarId,
-    blk_live_out: Option<&BTreeSet<VarId>>,
+    liveness: &BitLiveness,
+    blk_idx: Option<usize>,
+    scratch: &mut Vec<VarId>,
 ) -> bool {
     for st in &blk.stmts[start_idx..] {
-        let mut r = Vec::new();
-        collect_stmt_vars(st, &mut r);
-        if r.contains(&var) {
+        scratch.clear();
+        collect_stmt_vars(st, scratch);
+        if scratch.contains(&var) {
             return true;
         }
         match st {
             IrStmt::Assign { dst, .. } if *dst == var => return false,
-            IrStmt::CallStmt { ret_dst, .. } => {
-                if matches!(ret_dst, Some((d, _)) if *d == var) || matches!(var, VarId::Reg(_)) {
+            IrStmt::CallStmt { ret_dst, .. }
+                if (matches!(ret_dst, Some((d, _)) if *d == var) || matches!(var, VarId::Reg(_))) => {
                     return false;
                 }
-            }
             _ => {}
         }
     }
-    let mut tr = BTreeSet::new();
-    collect_term_vars(&blk.term, &mut tr);
-    if tr.contains(&var) {
+    scratch.clear();
+    collect_term_vars_vec(&blk.term, scratch);
+    if scratch.contains(&var) {
         return true;
     }
-    blk_live_out.map_or(false, |s| s.contains(&var))
+    blk_idx.is_some_and(|bi| liveness.is_live_out(bi, var))
 }
 
-fn count_var_in_expr(e: &Expr, target: VarId) -> usize {
-    let mut v = Vec::new();
-    e.collect_vars(&mut v);
-    v.into_iter().filter(|&x| x == target).count()
+fn count_var_in_expr(e: &Expr, target: VarId, scratch: &mut Vec<VarId>) -> usize {
+    scratch.clear();
+    e.collect_vars(scratch);
+    scratch.iter().filter(|&&x| x == target).count()
 }

@@ -9,7 +9,7 @@ use crate::ir::{
     VarId,
 };
 use crate::loader::BinaryImage;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 /// Fuses transient `SetFlags` statements with subsequent `Expr::FlagCond` consumers
 /// (conditional branches, `setcc`, `cmovcc`, `csel`, `cset`).
@@ -178,12 +178,11 @@ pub fn normalize_stack_frame(func: &mut IrFunction) -> HashMap<(u64, usize), i64
                     {
                         sp_off = new_sp;
                     }
-                } else if *dst == fp_var {
-                    if let Some(new_fp) = eval_stack_ptr_expr(value, sp_var, fp_var, sp_off, fp_off)
+                } else if *dst == fp_var
+                    && let Some(new_fp) = eval_stack_ptr_expr(value, sp_var, fp_var, sp_off, fp_off)
                     {
                         fp_off = Some(new_fp);
                     }
-                }
             }
         }
         for succ in blk.term.successors() {
@@ -213,22 +212,20 @@ pub fn normalize_stack_frame(func: &mut IrFunction) -> HashMap<(u64, usize), i64
         for stmt in std::mem::take(&mut blk.stmts) {
             match stmt {
                 IrStmt::Assign { dst, bits, value } => {
-                    if dst == sp_var {
-                        if let Some(new_sp) =
+                    if dst == sp_var
+                        && let Some(new_sp) =
                             eval_stack_ptr_expr(&value, sp_var, fp_var, sp_off, fp_off)
                         {
                             sp_off = new_sp;
                             continue; // Strip SP frame adjustments
                         }
-                    }
-                    if dst == fp_var {
-                        if let Some(new_fp) =
+                    if dst == fp_var
+                        && let Some(new_fp) =
                             eval_stack_ptr_expr(&value, sp_var, fp_var, sp_off, fp_off)
                         {
                             fp_off = Some(new_fp);
                             continue; // Strip FP frame setup (`mov rbp, rsp`)
                         }
-                    }
                     let rewritten = rewrite_stack_loads(&value, sp_var, fp_var, sp_off, fp_off);
                     // Check if this is restoring a saved callee-saved register from its spill slot.
                     if let Expr::Var {
@@ -259,8 +256,8 @@ pub fn normalize_stack_frame(func: &mut IrFunction) -> HashMap<(u64, usize), i64
                         eval_stack_ptr_expr(&addr, sp_var, fp_var, sp_off, fp_off)
                     {
                         // Is this a true prologue spill of an unmodified callee-saved register?
-                        if let Expr::Var { id: src_var, .. } = &val_rewritten {
-                            if is_entry
+                        if let Expr::Var { id: src_var, .. } = &val_rewritten
+                            && is_entry
                                 && !seen_call_in_entry
                                 && abi.is_callee_saved(*src_var)
                                 && !written_in_entry.contains(src_var)
@@ -269,7 +266,6 @@ pub fn normalize_stack_frame(func: &mut IrFunction) -> HashMap<(u64, usize), i64
                                 saved_callee_slots.insert(slot_off, *src_var);
                                 continue;
                             }
-                        }
                         new_stmts.push(IrStmt::Assign {
                             dst: VarId::Stack(slot_off),
                             bits,
@@ -516,11 +512,9 @@ fn strip_stack_canary(func: &mut IrFunction) {
                     },
                 ..
             } = st
-            {
-                if name.contains("stack_chk_fail") {
+                && name.contains("stack_chk_fail") {
                     canary_fail_blocks.insert(addr);
                 }
-            }
         }
     }
     if canary_fail_blocks.is_empty() {
@@ -562,11 +556,10 @@ pub fn recover_abi_and_calls(
     let float_ret_var = VarId::Reg(abi.float_ret_reg);
     let returns_float = function_returns_value(func, float_ret_var);
     let mut returns_int = function_returns_value(func, ret_var);
-    if returns_int && abi.arg_regs.first().copied() == Some(abi.ret_reg) {
-        if only_ptr_advance_writes(func, ret_var) && (returns_float || var_is_dereferenced(func, ret_var)) {
+    if returns_int && abi.arg_regs.first().copied() == Some(abi.ret_reg)
+        && only_ptr_advance_writes(func, ret_var) && (returns_float || var_is_dereferenced(func, ret_var)) {
             returns_int = false;
         }
-    }
 
     // 3. Detect live-in ABI argument registers (both integer and floating-point) at function entry.
     let live_in_entry = compute_entry_live_in(func, &abi);
@@ -591,9 +584,8 @@ pub fn recover_abi_and_calls(
     let mut init_stmts = Vec::new();
     let mut next_param_idx = 0usize;
     if let Some(max_idx) = max_int_param {
-        for idx in 0..=max_idx {
+        for (idx, &reg_id) in abi.arg_regs[..=max_idx].iter().enumerate() {
             let bits = int_widths.get(&idx).copied().unwrap_or(64);
-            let reg_id = abi.arg_regs[idx];
             func.params.push(ParamInfo {
                 id: VarId::Param(next_param_idx),
                 ty: CType::Unknown(bits),
@@ -608,9 +600,8 @@ pub fn recover_abi_and_calls(
         }
     }
     if let Some(max_fp) = max_fp_param {
-        for idx in 0..=max_fp {
+        for (idx, &reg_id) in abi.float_arg_regs[..=max_fp].iter().enumerate() {
             let bits = fp_widths.get(&idx).copied().unwrap_or(64);
-            let reg_id = abi.float_arg_regs[idx];
             func.params.push(ParamInfo {
                 id: VarId::Param(next_param_idx),
                 ty: CType::Float { bits },
@@ -624,12 +615,11 @@ pub fn recover_abi_and_calls(
             next_param_idx += 1;
         }
     }
-    if !init_stmts.is_empty() {
-        if let Some(entry_blk) = func.blocks.get_mut(&func.entry) {
+    if !init_stmts.is_empty()
+        && let Some(entry_blk) = func.blocks.get_mut(&func.entry) {
             init_stmts.append(&mut entry_blk.stmts);
             entry_blk.stmts = init_stmts;
         }
-    }
 
     // 4. Apply return type and return terminator register selection.
     if returns_float && !returns_int {
@@ -653,11 +643,10 @@ pub fn recover_abi_and_calls(
         let ret_bits = infer_ret_bits(func, ret_var);
         func.ret_type = CType::Unknown(ret_bits);
         for blk in func.blocks.values_mut() {
-            if let Terminator::Return(Some(Expr::Var { id, bits })) = &mut blk.term {
-                if *id == ret_var {
+            if let Terminator::Return(Some(Expr::Var { id, bits })) = &mut blk.term
+                && *id == ret_var {
                     *bits = ret_bits;
                 }
-            }
         }
     }
 }
@@ -732,11 +721,10 @@ fn var_is_dereferenced(func: &IrFunction, var: VarId) -> bool {
                         return true;
                     }
                 }
-                IrStmt::Assign { value, .. } => {
-                    if expr_derefs(value, var) {
+                IrStmt::Assign { value, .. }
+                    if expr_derefs(value, var) => {
                         return true;
                     }
-                }
                 _ => {}
             }
         }
@@ -764,12 +752,10 @@ pub fn promote_entry_param_spills(func: &mut IrFunction) {
                 ..
             },
         } = st
-        {
-            if !used_params.contains(src) {
+            && !used_params.contains(src) {
                 spill_map.insert(*dst, (*src, *bits));
                 used_params.insert(*src);
             }
-        }
     }
 
     if spill_map.is_empty() {
@@ -791,15 +777,14 @@ pub fn promote_entry_param_spills(func: &mut IrFunction) {
 
     // Update parameter widths from their spilled store widths (preserving float types!).
     for (&_slot, &(param_id, bits)) in &spill_map {
-        if let VarId::Param(idx) = param_id {
-            if let Some(p) = func.params.get_mut(idx) {
+        if let VarId::Param(idx) = param_id
+            && let Some(p) = func.params.get_mut(idx) {
                 if p.ty.is_float() {
                     p.ty = CType::Float { bits };
                 } else {
                     p.ty = CType::Unknown(bits);
                 }
             }
-        }
     }
 
     // Rewrite every reference and assignment of the spilled stack slot to its Param(idx).
@@ -813,11 +798,9 @@ pub fn promote_entry_param_spills(func: &mut IrFunction) {
                 value: Expr::Var { id, .. },
                 ..
             } = &st
-            {
-                if dst == id {
+                && dst == id {
                     continue;
                 }
-            }
             new_stmts.push(st);
         }
         blk.stmts = new_stmts;
@@ -859,7 +842,7 @@ pub fn promote_register_params(func: &mut IrFunction) {
         }
 
         // Only rename if `reg_var` is initialized to `param_var` in the entry block.
-        let has_entry_init = func.blocks.get(&func.entry).map_or(false, |eb| {
+        let has_entry_init = func.blocks.get(&func.entry).is_some_and(|eb| {
             eb.stmts.iter().any(|s| {
                 matches!(
                     s,
@@ -889,11 +872,9 @@ pub fn promote_register_params(func: &mut IrFunction) {
                 value: Expr::Var { id, .. },
                 ..
             } = &st
-            {
-                if dst == id {
+                && dst == id {
                     continue;
                 }
-            }
             new_stmts.push(st);
         }
         blk.stmts = new_stmts;
@@ -909,11 +890,9 @@ fn param_used_independently(func: &IrFunction, param: VarId, reg: VarId) -> bool
                 value: Expr::Var { id, .. },
                 ..
             } = st
-            {
-                if *dst == reg && *id == param {
+                && *dst == reg && *id == param {
                     continue;
                 }
-            }
             let mut vars = Vec::new();
             match st {
                 IrStmt::Assign { dst, value, .. } => {
@@ -1179,11 +1158,10 @@ fn resolve_simple_expr(
                 }
                 return Expr::int(addr as i64, *bits);
             }
-            if let Expr::StringLit(_) = &l {
-                if let Expr::IntLit { value: 0, .. } = &r {
+            if let Expr::StringLit(_) = &l
+                && let Expr::IntLit { value: 0, .. } = &r {
                     return l;
                 }
-            }
             Expr::Binary {
                 op: BinOp::Add,
                 lhs: Box::new(l),
@@ -1201,84 +1179,140 @@ fn resolve_simple_expr(
     }
 }
 
-/// Computes which variables are live-in at function entry (and their widest observed read bitwidth).
+/// Computes which ABI argument registers are live-in at function entry (and their widest observed read bitwidth).
 fn compute_entry_live_in(func: &IrFunction, abi: &AbiInfo) -> HashMap<VarId, u8> {
-    let mut use_sets: BTreeMap<u64, HashMap<VarId, u8>> = BTreeMap::new();
-    let mut def_sets: BTreeMap<u64, BTreeSet<VarId>> = BTreeMap::new();
+    // Only the ABI integer and float argument registers (<= 16 regs) are ever queried by callers.
+    const MAX_ARG_REGS: usize = 16;
+    let mut tracked = [VarId::Reg(0); MAX_ARG_REGS];
+    let mut n_tracked = 0usize;
+    for &r in abi.arg_regs.iter().chain(abi.float_arg_regs.iter()) {
+        if n_tracked < MAX_ARG_REGS {
+            let v = VarId::Reg(r);
+            if !tracked[..n_tracked].contains(&v) {
+                tracked[n_tracked] = v;
+                n_tracked += 1;
+            }
+        }
+    }
+    if n_tracked == 0 || func.blocks.is_empty() {
+        return HashMap::new();
+    }
 
-    for (&addr, blk) in &func.blocks {
-        let mut uses: HashMap<VarId, u8> = HashMap::new();
-        let mut defs: BTreeSet<VarId> = BTreeSet::new();
+    let slot_of = |v: VarId| -> Option<usize> {
+        if !matches!(v, VarId::Reg(_)) {
+            return None;
+        }
+        tracked[..n_tracked].iter().position(|&t| t == v)
+    };
+
+    let mut caller_saved_mask: u32 = 0;
+    for &cr in abi.caller_saved {
+        if let Some(s) = slot_of(VarId::Reg(cr)) {
+            caller_saved_mask |= 1u32 << s;
+        }
+    }
+
+    let n_blocks = func.blocks.len();
+    let mut block_addrs = Vec::with_capacity(n_blocks);
+    let mut addr_to_idx: HashMap<u64, usize> = HashMap::with_capacity(n_blocks);
+    for (i, &addr) in func.blocks.keys().enumerate() {
+        block_addrs.push(addr);
+        addr_to_idx.insert(addr, i);
+    }
+
+    let mut use_widths: Vec<[u8; MAX_ARG_REGS]> = vec![[0u8; MAX_ARG_REGS]; n_blocks];
+    let mut def_masks: Vec<u32> = vec![0u32; n_blocks];
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
+    let mut rvars: Vec<(VarId, u8)> = Vec::with_capacity(16);
+
+    for (bi, &addr) in block_addrs.iter().enumerate() {
+        let blk = &func.blocks[&addr];
+        let mut uses = [0u8; MAX_ARG_REGS];
+        let mut defs: u32 = 0;
         for st in &blk.stmts {
-            let mut rvars = Vec::new();
+            rvars.clear();
             collect_stmt_reads_with_bits(st, &mut rvars);
-            for (v, b) in rvars {
-                if !defs.contains(&v) {
-                    uses.entry(v)
-                        .and_modify(|w| *w = (*w).max(b))
-                        .or_insert(b);
+            for &(v, b) in &rvars {
+                if let Some(s) = slot_of(v)
+                    && (defs & (1u32 << s)) == 0
+                {
+                    uses[s] = uses[s].max(b.max(1));
                 }
             }
             match st {
                 IrStmt::Assign { dst, .. } => {
-                    defs.insert(*dst);
+                    if let Some(s) = slot_of(*dst) {
+                        defs |= 1u32 << s;
+                    }
                 }
                 IrStmt::CallStmt { .. } => {
-                    for &cr in abi.caller_saved {
-                        defs.insert(VarId::Reg(cr));
-                    }
+                    defs |= caller_saved_mask;
                 }
                 _ => {}
             }
         }
-        let mut tvars = Vec::new();
-        collect_term_reads_with_bits(&blk.term, &mut tvars);
-        for (v, b) in tvars {
+        rvars.clear();
+        collect_term_reads_with_bits(&blk.term, &mut rvars);
+        for &(v, b) in &rvars {
             // Do not treat raw return register in Return as a live-in parameter unless also written/used as arg!
             if matches!(blk.term, Terminator::Return(_)) && v == VarId::Reg(abi.ret_reg) {
                 continue;
             }
-            if !defs.contains(&v) {
-                uses.entry(v)
-                    .and_modify(|w| *w = (*w).max(b))
-                    .or_insert(b);
+            if let Some(s) = slot_of(v)
+                && (defs & (1u32 << s)) == 0
+            {
+                uses[s] = uses[s].max(b.max(1));
             }
         }
-        use_sets.insert(addr, uses);
-        def_sets.insert(addr, defs);
+        use_widths[bi] = uses;
+        def_masks[bi] = defs;
+        succs.push(
+            blk.term
+                .successors()
+                .into_iter()
+                .filter_map(|s| addr_to_idx.get(&s).copied())
+                .collect(),
+        );
     }
 
-    let mut live_in: BTreeMap<u64, HashMap<VarId, u8>> = BTreeMap::new();
+    let mut live_in: Vec<[u8; MAX_ARG_REGS]> = vec![[0u8; MAX_ARG_REGS]; n_blocks];
     let mut changed = true;
     while changed {
         changed = false;
-        for (&addr, blk) in func.blocks.iter().rev() {
-            let mut out: HashMap<VarId, u8> = HashMap::new();
-            for s in blk.term.successors() {
-                if let Some(s_in) = live_in.get(&s) {
-                    for (&v, &b) in s_in {
-                        out.entry(v).and_modify(|w| *w = (*w).max(b)).or_insert(b);
+        for bi in (0..n_blocks).rev() {
+            let mut out = [0u8; MAX_ARG_REGS];
+            for &si in &succs[bi] {
+                let s_in = &live_in[si];
+                for s in 0..n_tracked {
+                    if s_in[s] > out[s] {
+                        out[s] = s_in[s];
                     }
                 }
             }
-            let defs = &def_sets[&addr];
-            let mut new_in = use_sets[&addr].clone();
-            for (v, b) in out {
-                if !defs.contains(&v) {
-                    new_in
-                        .entry(v)
-                        .and_modify(|w| *w = (*w).max(b))
-                        .or_insert(b);
+            let defs = def_masks[bi];
+            let mut new_in = use_widths[bi];
+            for s in 0..n_tracked {
+                if (defs & (1u32 << s)) == 0 && out[s] > new_in[s] {
+                    new_in[s] = out[s];
                 }
             }
-            if live_in.get(&addr) != Some(&new_in) {
-                live_in.insert(addr, new_in);
+            if live_in[bi] != new_in {
+                live_in[bi] = new_in;
                 changed = true;
             }
         }
     }
 
-    live_in.remove(&func.entry).unwrap_or_default()
+    let mut result = HashMap::with_capacity(n_tracked);
+    if let Some(&entry_idx) = addr_to_idx.get(&func.entry) {
+        for (s, &v) in tracked[..n_tracked].iter().enumerate() {
+            let w = live_in[entry_idx][s];
+            if w > 0 {
+                result.insert(v, w);
+            }
+        }
+    }
+    result
 }
 
 /// Determines whether a function actually returns a value (rather than being `void`).
@@ -1358,11 +1392,10 @@ fn function_returns_value(func: &IrFunction, ret_var: VarId) -> bool {
     }
 
     for (&addr, blk) in &func.blocks {
-        if matches!(blk.term, Terminator::Return(_)) {
-            if exit_state.get(&addr).copied().unwrap_or(false) {
+        if matches!(blk.term, Terminator::Return(_))
+            && exit_state.get(&addr).copied().unwrap_or(false) {
                 return true;
             }
-        }
     }
     false
 }
@@ -1635,11 +1668,10 @@ fn rewrite_vars_in_stmt(st: &mut IrStmt, map: &HashMap<VarId, (VarId, u8)>) {
             for a in args {
                 rewrite_vars_in_expr(a, map);
             }
-            if let Some((dst, _)) = ret_dst {
-                if let Some(&(new_id, _)) = map.get(dst) {
+            if let Some((dst, _)) = ret_dst
+                && let Some(&(new_id, _)) = map.get(dst) {
                     *dst = new_id;
                 }
-            }
         }
         _ => {}
     }

@@ -118,9 +118,9 @@ pub fn assign_semantic_names(func: &IrFunction, ast: &[CStmt]) -> HashMap<VarId,
                 } else {
                     "arr"
                 }
-            } else if u.map_or(false, |x| x.is_loop_bound) {
+            } else if u.is_some_and(|x| x.is_loop_bound) {
                 if has_char_ptr && char_ptr_count == 1 { "len" } else { "n" }
-            } else if u.map_or(false, |x| x.compared_with_array_elem) {
+            } else if u.is_some_and(|x| x.compared_with_array_elem) {
                 "target"
             } else if int_param_count == 1 && func.params.len() == 1 {
                 if p.ty.is_float() { "x" } else { "n" }
@@ -149,13 +149,13 @@ pub fn assign_semantic_names(func: &IrFunction, ast: &[CStmt]) -> HashMap<VarId,
         let u = usage.get(&var);
         let ty = func.var_types.get(&var);
 
-        let preferred = if u.map_or(false, |x| x.is_midpoint) {
+        let preferred = if u.is_some_and(|x| x.is_midpoint) {
             "mid"
-        } else if has_midpoint && u.map_or(false, |x| x.init_zero && !x.updated_plus_eq && !x.is_for_index) {
+        } else if has_midpoint && u.is_some_and(|x| x.init_zero && !x.updated_plus_eq && !x.is_for_index) {
             "low"
-        } else if has_midpoint && u.map_or(false, |x| x.init_n_minus_one) {
+        } else if has_midpoint && u.is_some_and(|x| x.init_n_minus_one) {
             "high"
-        } else if u.map_or(false, |x| x.is_for_index) {
+        } else if u.is_some_and(|x| x.is_for_index) {
             let n = loop_idx_names
                 .get(loop_idx_cursor)
                 .copied()
@@ -245,11 +245,9 @@ fn analyze_stmts(
                 ..
             },
         ) = (&win[0], &win[1], &win[2])
-        {
-            if dst == v3 {
+            && dst == v3 {
                 usage.entry(*dst).or_default().is_swap_tmp = true;
             }
-        }
     }
 
     for st in stmts {
@@ -403,27 +401,23 @@ fn analyze_loop_cond(cond: &Expr, usage: &mut HashMap<VarId, VarUsage>) {
             lhs: b_lhs,
             ..
         } = rhs.as_ref()
-        {
-            if let Expr::Var { id: bound, .. } = b_lhs.as_ref() {
+            && let Expr::Var { id: bound, .. } = b_lhs.as_ref() {
                 usage.entry(*bound).or_default().is_loop_bound = true;
             }
-        }
     }
 }
 
 fn analyze_expr_clues(expr: &Expr, usage: &mut HashMap<VarId, VarUsage>) {
     match expr {
         Expr::Compare { lhs, rhs, .. } => {
-            if matches!(lhs.as_ref(), Expr::ArrayIndex { .. }) {
-                if let Expr::Var { id, .. } = rhs.as_ref() {
+            if matches!(lhs.as_ref(), Expr::ArrayIndex { .. })
+                && let Expr::Var { id, .. } = rhs.as_ref() {
                     usage.entry(*id).or_default().compared_with_array_elem = true;
                 }
-            }
-            if matches!(rhs.as_ref(), Expr::ArrayIndex { .. }) {
-                if let Expr::Var { id, .. } = lhs.as_ref() {
+            if matches!(rhs.as_ref(), Expr::ArrayIndex { .. })
+                && let Expr::Var { id, .. } = lhs.as_ref() {
                     usage.entry(*id).or_default().compared_with_array_elem = true;
                 }
-            }
             analyze_expr_clues(lhs, usage);
             analyze_expr_clues(rhs, usage);
         }

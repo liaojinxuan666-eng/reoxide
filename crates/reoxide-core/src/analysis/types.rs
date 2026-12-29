@@ -410,20 +410,16 @@ fn collect_expr_type_clues(
                 rhs,
                 ..
             } = addr.as_ref()
-            {
-                if let (
+                && let (
                     Expr::Var {
                         id: base_id @ VarId::Param(_),
                         ..
                     },
                     Expr::Var { id: off_id, .. },
                 ) = (lhs.as_ref(), rhs.as_ref())
-                {
-                    if !matches!(off_id, VarId::Param(_)) {
+                    && !matches!(off_id, VarId::Param(_)) {
                         ptr_elem.entry(*base_id).or_insert((8, true, false));
                     }
-                }
-            }
             collect_expr_type_clues(
                 addr,
                 false,

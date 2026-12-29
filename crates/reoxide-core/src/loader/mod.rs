@@ -118,6 +118,9 @@ pub struct BinaryImage {
     symbol_by_addr: HashMap<u64, usize>,
     reloc_by_addr: HashMap<u64, usize>,
     relocs_by_vaddr: Vec<(u64, usize)>,
+    /// Non-empty sections sorted by `(vaddr, end, section_idx)` for O(log S) lookup.
+    sections_by_vaddr: Vec<(u64, u64, usize)>,
+    sections_disjoint: bool,
 }
 
 impl BinaryImage {
@@ -149,6 +152,8 @@ impl BinaryImage {
             symbol_by_addr: HashMap::new(),
             reloc_by_addr: HashMap::new(),
             relocs_by_vaddr: Vec::new(),
+            sections_by_vaddr: Vec::new(),
+            sections_disjoint: true,
         };
         img.rebuild_indices();
         img
@@ -157,6 +162,20 @@ impl BinaryImage {
     pub fn rebuild_indices(&mut self) {
         self.source_language =
             crate::demangle::detect_source_language(&self.sections, &self.symbols);
+        self.sections_by_vaddr.clear();
+        for (idx, sec) in self.sections.iter().enumerate() {
+            if sec.size > 0 {
+                self.sections_by_vaddr
+                    .push((sec.vaddr, sec.vaddr.saturating_add(sec.size), idx));
+            }
+        }
+        self.sections_by_vaddr
+            .sort_unstable_by_key(|&(va, _, idx)| (va, idx));
+        self.sections_disjoint = self
+            .sections_by_vaddr
+            .windows(2)
+            .all(|w| w[0].1 <= w[1].0);
+
         self.symbol_by_addr.clear();
         for (idx, sym) in self.symbols.iter().enumerate() {
             if sym.addr == 0 && sym.is_external {
@@ -218,6 +237,18 @@ impl BinaryImage {
     }
 
     pub fn section_containing(&self, vaddr: u64) -> Option<&Section> {
+        if self.sections_disjoint && !self.sections_by_vaddr.is_empty() {
+            let pos = self
+                .sections_by_vaddr
+                .partition_point(|&(va, _, _)| va <= vaddr);
+            if pos > 0 {
+                let &(va, end, idx) = &self.sections_by_vaddr[pos - 1];
+                if vaddr >= va && vaddr < end {
+                    return Some(&self.sections[idx]);
+                }
+            }
+            return None;
+        }
         self.sections.iter().find(|s| {
             s.size > 0 && vaddr >= s.vaddr && vaddr < s.vaddr.saturating_add(s.size)
         })
@@ -330,14 +361,13 @@ impl BinaryImage {
         funcs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         let mut dedup: Vec<(u64, u64, String, usize)> = Vec::new();
         for f in funcs {
-            if let Some(last) = dedup.last_mut() {
-                if last.0 == f.0 {
+            if let Some(last) = dedup.last_mut()
+                && last.0 == f.0 {
                     if last.2.starts_with('_') && !f.2.starts_with('_') {
                         *last = f;
                     }
                     continue;
                 }
-            }
             dedup.push(f);
         }
 
@@ -387,22 +417,18 @@ impl BinaryImage {
                         start = Some(i);
                     }
                 } else {
-                    if let Some(s) = start.take() {
-                        if i - s >= min_len {
-                            if let Ok(text) = std::str::from_utf8(&sec.data[s..i]) {
+                    if let Some(s) = start.take()
+                        && i - s >= min_len
+                            && let Ok(text) = std::str::from_utf8(&sec.data[s..i]) {
                                 results.push((sec.vaddr + s as u64, text.to_string()));
                             }
-                        }
-                    }
                 }
             }
-            if let Some(s) = start {
-                if sec.data.len() - s >= min_len {
-                    if let Ok(text) = std::str::from_utf8(&sec.data[s..]) {
+            if let Some(s) = start
+                && sec.data.len() - s >= min_len
+                    && let Ok(text) = std::str::from_utf8(&sec.data[s..]) {
                         results.push((sec.vaddr + s as u64, text.to_string()));
                     }
-                }
-            }
         }
         results
     }
@@ -447,7 +473,7 @@ pub fn is_runtime_boilerplate(name: &str) -> bool {
 }
 
 pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16> {
-    if off + 2 > data.len() {
+    if off.checked_add(2).is_none_or(|end| end > data.len()) {
         return Err(Error::OutOfBounds {
             offset: off,
             len: data.len(),
@@ -457,7 +483,7 @@ pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16> {
 }
 
 pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32> {
-    if off + 4 > data.len() {
+    if off.checked_add(4).is_none_or(|end| end > data.len()) {
         return Err(Error::OutOfBounds {
             offset: off,
             len: data.len(),
@@ -472,7 +498,7 @@ pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32> {
 }
 
 pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64> {
-    if off + 8 > data.len() {
+    if off.checked_add(8).is_none_or(|end| end > data.len()) {
         return Err(Error::OutOfBounds {
             offset: off,
             len: data.len(),

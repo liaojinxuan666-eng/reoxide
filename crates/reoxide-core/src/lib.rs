@@ -152,43 +152,143 @@ impl Engine {
         self.compute_signatures_and_irs(&self.image.functions(false)).0
     }
 
-    /// Runs the interprocedural signature passes over `funcs`.
+    /// Computes interprocedural signatures only for `root` and its transitive internal callees
+    /// up to 2 call-graph hops (exact for 2-pass leaf-to-caller propagation, while avoiding
+    /// analyzing unrelated functions in large binaries).
+    pub fn compute_signatures_for(&self, root: &FunctionSpan) -> HashMap<String, InferredSig> {
+        let all_funcs = self.image.functions(false);
+        let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(all_funcs.len());
+        let mut by_addr: HashMap<u64, usize> = HashMap::with_capacity(all_funcs.len());
+        for (i, f) in all_funcs.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_insert(i);
+            by_addr.entry(f.addr).or_insert(i);
+        }
+
+        let mut selected: Vec<FunctionSpan> = Vec::new();
+        let mut seen_addrs: HashSet<u64> = HashSet::new();
+        let mut frontier: Vec<FunctionSpan> = vec![root.clone()];
+        seen_addrs.insert(root.addr);
+
+        for hop in 0..=2 {
+            let mut next_frontier: Vec<FunctionSpan> = Vec::new();
+            for span in frontier {
+                if hop < 2
+                    && let Ok(ir) =
+                        build_ir_function(&self.image, &span.name, span.addr, span.size)
+                {
+                    let mut direct_names = HashSet::new();
+                    let mut direct_addrs = HashSet::new();
+                    collect_ir_direct_callees(&ir, &mut direct_names, &mut direct_addrs);
+                    for addr in direct_addrs {
+                        if let Some(&idx) = by_addr.get(&addr) {
+                            let callee = &all_funcs[idx];
+                            if seen_addrs.insert(callee.addr) {
+                                next_frontier.push(callee.clone());
+                            }
+                        }
+                    }
+                    for name in direct_names {
+                        if let Some(&idx) = by_name.get(name.as_str()) {
+                            let callee = &all_funcs[idx];
+                            if seen_addrs.insert(callee.addr) {
+                                next_frontier.push(callee.clone());
+                            }
+                        }
+                    }
+                }
+                selected.push(span);
+            }
+            frontier = next_frontier;
+            if frontier.is_empty() {
+                break;
+            }
+        }
+
+        self.compute_signatures_and_irs(&selected).0
+    }
+
+    /// Runs selective incremental interprocedural signature passes over `funcs`.
     ///
-    /// Returns the final signatures plus, when the signatures reached a fixed point, the IR of each
-    /// function analyzed against exactly those final signatures (so callers can reuse it instead of
-    /// lifting and analyzing every function again). `None` entries mark functions that failed to lift.
+    /// - Pass 1 lifts and analyzes every function once, recording its direct internal callees.
+    /// - Pass 2 only re-analyzes functions that actually call another internal function.
+    /// - If any signature changed in Pass 2, Pass 3 only refreshes direct callers of the changed
+    ///   callees so the returned IRs always reflect the exact final signatures without discarding
+    ///   already-converged functions.
     fn compute_signatures_and_irs(
         &self,
         funcs: &[FunctionSpan],
     ) -> (HashMap<String, InferredSig>, Option<Vec<Option<IrFunction>>>) {
-        let mut sigs: HashMap<String, InferredSig> = HashMap::new();
-        let mut last_irs: Vec<Option<IrFunction>> = Vec::new();
-        // 2 quick passes allow leaf-to-caller propagation even when functions appear out of order.
-        for _ in 0..2 {
-            let prev = sigs.clone();
-            last_irs.clear();
-            for f in funcs {
-                match build_ir_function(&self.image, &f.name, f.addr, f.size) {
-                    Ok(mut ir) => {
-                        analyze_function(&mut ir, &self.image, &prev);
-                        sigs.insert(
-                            f.name.clone(),
-                            InferredSig {
-                                params: ir.params.iter().map(|p| p.ty.clone()).collect(),
-                                ret: ir.ret_type.clone(),
-                            },
-                        );
-                        last_irs.push(Some(ir));
-                    }
-                    Err(_) => last_irs.push(None),
+        let mut sigs: HashMap<String, InferredSig> = HashMap::with_capacity(funcs.len());
+        let mut irs: Vec<Option<IrFunction>> = Vec::with_capacity(funcs.len());
+        let mut callees: Vec<HashSet<String>> = Vec::with_capacity(funcs.len());
+        let empty_sigs: HashMap<String, InferredSig> = HashMap::new();
+
+        // Pass 1: Lift & analyze every function once.
+        for f in funcs {
+            match build_ir_function(&self.image, &f.name, f.addr, f.size) {
+                Ok(mut ir) => {
+                    analyze_function(&mut ir, &self.image, &empty_sigs);
+                    let mut direct_names = HashSet::new();
+                    let mut direct_addrs = HashSet::new();
+                    collect_ir_direct_callees(&ir, &mut direct_names, &mut direct_addrs);
+                    sigs.insert(
+                        f.name.clone(),
+                        InferredSig {
+                            params: ir.params.iter().map(|p| p.ty.clone()).collect(),
+                            ret: ir.ret_type.clone(),
+                        },
+                    );
+                    callees.push(direct_names);
+                    irs.push(Some(ir));
+                }
+                Err(_) => {
+                    callees.push(HashSet::new());
+                    irs.push(None);
                 }
             }
-            if sigs == prev {
-                // Fixed point: the IRs of this pass were analyzed with the final signatures.
-                return (sigs, Some(last_irs));
+        }
+
+        if sigs.is_empty() {
+            return (sigs, Some(irs));
+        }
+
+        // Pass 2 (selective): Only re-analyze functions that call at least one internal function.
+        let prev = sigs.clone();
+        let mut changed_in_pass2: HashSet<String> = HashSet::new();
+        for (idx, f) in funcs.iter().enumerate() {
+            if irs[idx].is_none() || !callees[idx].iter().any(|c| prev.contains_key(c)) {
+                continue;
+            }
+            if let Ok(mut ir) = build_ir_function(&self.image, &f.name, f.addr, f.size) {
+                analyze_function(&mut ir, &self.image, &prev);
+                let new_sig = InferredSig {
+                    params: ir.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: ir.ret_type.clone(),
+                };
+                if prev.get(&f.name) != Some(&new_sig) {
+                    sigs.insert(f.name.clone(), new_sig);
+                    changed_in_pass2.insert(f.name.clone());
+                }
+                irs[idx] = Some(ir);
             }
         }
-        (sigs, None)
+
+        // Pass 3 (selective refresh): Only refresh callers whose callee's signature changed in Pass 2.
+        if !changed_in_pass2.is_empty() {
+            for (idx, f) in funcs.iter().enumerate() {
+                if irs[idx].is_none()
+                    || !callees[idx].iter().any(|c| changed_in_pass2.contains(c))
+                {
+                    continue;
+                }
+                if let Ok(mut ir) = build_ir_function(&self.image, &f.name, f.addr, f.size) {
+                    analyze_function(&mut ir, &self.image, &sigs);
+                    irs[idx] = Some(ir);
+                }
+            }
+        }
+
+        (sigs, Some(irs))
     }
 
     pub fn lift_and_analyze(
@@ -519,7 +619,7 @@ impl Engine {
                         ..
                     } = pf
                 {
-                    proto_block.push_str(proto);
+                    append_prototype(&mut proto_block, proto);
                 }
             }
             if !proto_block.is_empty() {
@@ -632,7 +732,7 @@ impl Engine {
                 } = pf
                     && (name != "main" || main_is_called)
                 {
-                    proto_block.push_str(proto);
+                    append_prototype(&mut proto_block, proto);
                 }
             }
             if !proto_block.is_empty() {
@@ -951,5 +1051,108 @@ fn rename_struct_in_type(ty: &mut crate::ir::CType, map: &HashMap<String, String
         }
         crate::ir::CType::Ptr { inner, .. } => rename_struct_in_type(inner, map),
         _ => {}
+    }
+}
+
+fn append_prototype(proto_block: &mut String, proto: &str) {
+    let is_ns_block = proto.starts_with("namespace ");
+    if !proto_block.is_empty() && (is_ns_block || proto_block.ends_with("// namespace ") || proto_block.lines().last().is_some_and(|l| l.starts_with("} // namespace ")))
+        && !proto_block.ends_with("\n\n") {
+            proto_block.push('\n');
+        }
+    proto_block.push_str(proto);
+}
+
+fn collect_ir_direct_callees(
+    ir: &IrFunction,
+    names: &mut HashSet<String>,
+    addrs: &mut HashSet<u64>,
+) {
+    use crate::ir::{CallTarget, Expr, IrStmt, Terminator};
+    fn visit_expr(e: &Expr, names: &mut HashSet<String>, addrs: &mut HashSet<u64>) {
+        match e {
+            Expr::Call { target, args, .. } => {
+                match target {
+                    CallTarget::Direct { addr, name } => {
+                        addrs.insert(*addr);
+                        if let Some(n) = name {
+                            names.insert(n.clone());
+                        }
+                    }
+                    CallTarget::Indirect(inner) => visit_expr(inner, names, addrs),
+                }
+                for a in args {
+                    visit_expr(a, names, addrs);
+                }
+            }
+            Expr::AddrOf(x)
+            | Expr::Load { addr: x, .. }
+            | Expr::Unary { expr: x, .. }
+            | Expr::Cast { expr: x, .. }
+            | Expr::FieldAccess { base: x, .. } => visit_expr(x, names, addrs),
+            Expr::ArrayIndex { base, index, .. } => {
+                visit_expr(base, names, addrs);
+                visit_expr(index, names, addrs);
+            }
+            Expr::Binary { lhs, rhs, .. } | Expr::Compare { lhs, rhs, .. } => {
+                visit_expr(lhs, names, addrs);
+                visit_expr(rhs, names, addrs);
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                visit_expr(cond, names, addrs);
+                visit_expr(then_expr, names, addrs);
+                visit_expr(else_expr, names, addrs);
+            }
+            _ => {}
+        }
+    }
+
+    for blk in ir.blocks.values() {
+        for st in &blk.stmts {
+            match st {
+                IrStmt::CallStmt { target, args, .. } => {
+                    match target {
+                        CallTarget::Direct { addr, name } => {
+                            addrs.insert(*addr);
+                            if let Some(n) = name {
+                                names.insert(n.clone());
+                            }
+                        }
+                        CallTarget::Indirect(inner) => visit_expr(inner, names, addrs),
+                    }
+                    for a in args {
+                        visit_expr(a, names, addrs);
+                    }
+                }
+                IrStmt::Assign { value, .. } => visit_expr(value, names, addrs),
+                IrStmt::Store { addr, value, .. } | IrStmt::FieldStore { base: addr, value, .. } => {
+                    visit_expr(addr, names, addrs);
+                    visit_expr(value, names, addrs);
+                }
+                IrStmt::ArrayStore { base, index, value, .. } => {
+                    visit_expr(base, names, addrs);
+                    visit_expr(index, names, addrs);
+                    visit_expr(value, names, addrs);
+                }
+                IrStmt::SetFlags { lhs, rhs, .. } => {
+                    visit_expr(lhs, names, addrs);
+                    visit_expr(rhs, names, addrs);
+                }
+                IrStmt::Nop => {}
+            }
+        }
+        match &blk.term {
+            Terminator::Branch { cond, .. } => visit_expr(cond, names, addrs),
+            Terminator::Switch { expr, .. } | Terminator::IndirectJump(expr) => {
+                visit_expr(expr, names, addrs);
+            }
+            Terminator::Return(Some(e)) => visit_expr(e, names, addrs),
+            _ => {}
+        }
     }
 }

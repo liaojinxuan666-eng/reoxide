@@ -4,9 +4,31 @@ use reoxide_core::codegen::EmitOptions;
 use reoxide_core::demangle::{demangle_display, demangle_symbol};
 use reoxide_core::{sanitize_file_stem, Engine, TargetLanguage};
 use std::env;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
+
+enum CliError {
+    BrokenPipe,
+    Message(String),
+}
+
+impl From<String> for CliError {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
+
+impl From<io::Error> for CliError {
+    fn from(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            Self::BrokenPipe
+        } else {
+            Self::Message(err.to_string())
+        }
+    }
+}
 
 fn print_usage() {
     eprintln!(
@@ -41,17 +63,23 @@ fn main() {
         return;
     }
 
-    if let Err(msg) = run(&args) {
-        eprintln!("error: {msg}");
-        process::exit(1);
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let res = run(&args, &mut out).and_then(|()| out.flush().map_err(CliError::from));
+    match res {
+        Ok(()) | Err(CliError::BrokenPipe) => {}
+        Err(CliError::Message(msg)) => {
+            let _ = writeln!(io::stderr(), "error: {msg}");
+            process::exit(1);
+        }
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let cmd = args[0].as_str();
     if args.len() < 2 {
         print_usage();
-        return Err("missing <BINARY> path".into());
+        return Err("missing <BINARY> path".to_string().into());
     }
     let path = &args[1];
     let rest = &args[2..];
@@ -61,25 +89,26 @@ fn run(args: &[String]) -> Result<(), String> {
 
     match cmd {
         "info" => {
-            println!("File:        {path}");
-            println!("Format:      {}", img.format);
-            println!("Arch:        {}", img.arch);
+            writeln!(out, "File:        {path}")?;
+            writeln!(out, "Format:      {}", img.format)?;
+            writeln!(out, "Arch:        {}", img.arch)?;
             if let Some(ref variant) = img.arch_variant {
-                println!("Variant:     {variant}");
+                writeln!(out, "Variant:     {variant}")?;
             }
-            println!("Language:    {}", img.source_language);
-            println!("Endianness:  {:?}", img.endian);
-            println!("Entry Point: {:#x}", img.entry_point);
-            println!("Image Base:  {:#x}", img.image_base);
-            println!("Sections:    {}", img.sections.len());
-            println!("Symbols:     {}", img.symbols.len());
-            println!("Functions:   {}", img.functions(false).len());
+            writeln!(out, "Language:    {}", img.source_language)?;
+            writeln!(out, "Endianness:  {:?}", img.endian)?;
+            writeln!(out, "Entry Point: {:#x}", img.entry_point)?;
+            writeln!(out, "Image Base:  {:#x}", img.image_base)?;
+            writeln!(out, "Sections:    {}", img.sections.len())?;
+            writeln!(out, "Symbols:     {}", img.symbols.len())?;
+            writeln!(out, "Functions:   {}", img.functions(false).len())?;
         }
         "sections" => {
-            println!(
+            writeln!(
+                out,
                 "{:<4} {:<24} {:<14} {:<10} {:<10} PERMS",
                 "IDX", "NAME", "VADDR", "SIZE", "OFFSET"
-            );
+            )?;
             for s in &img.sections {
                 if s.name.is_empty() && s.size == 0 {
                     continue;
@@ -90,10 +119,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     if s.writable { 'w' } else { '-' },
                     if s.executable { 'x' } else { '-' }
                 );
-                println!(
+                writeln!(
+                    out,
                     "{:<4} {:<24} {:#012x}   {:#08x}   {:#08x}   {}",
                     s.index, s.name, s.vaddr, s.size, s.file_offset, perms
-                );
+                )?;
             }
         }
         "symbols" => {
@@ -107,20 +137,21 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             };
             if show_all {
-                println!("{:<14} {:<10} {:<10} NAME", "ADDR", "SIZE", "KIND");
+                writeln!(out, "{:<14} {:<10} {:<10} NAME", "ADDR", "SIZE", "KIND")?;
                 for sym in &img.symbols {
-                    println!(
+                    writeln!(
+                        out,
                         "{:#012x}   {:#08x}   {:<10} {}",
                         sym.addr,
                         sym.size,
                         format!("{:?}", sym.kind),
                         fmt_name(&sym.name)
-                    );
+                    )?;
                 }
             } else {
-                println!("{:<14} {:<10} FUNCTION", "ADDR", "SIZE");
+                writeln!(out, "{:<14} {:<10} FUNCTION", "ADDR", "SIZE")?;
                 for f in img.functions(false) {
-                    println!("{:#012x}   {:#08x}   {}", f.addr, f.size, fmt_name(&f.name));
+                    writeln!(out, "{:#012x}   {:#08x}   {}", f.addr, f.size, fmt_name(&f.name))?;
                 }
             }
         }
@@ -132,7 +163,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 min_len = v.parse().unwrap_or(4);
             }
             for (addr, text) in img.extract_strings(min_len) {
-                println!("{addr:#010x}: {text:?}");
+                writeln!(out, "{addr:#010x}: {text:?}")?;
             }
         }
         "disasm" => {
@@ -144,14 +175,14 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             for (idx, sp) in spans.iter().enumerate() {
                 if idx > 0 {
-                    println!();
+                    writeln!(out)?;
                 }
                 let display = demangle_display(&sp.name);
-                println!("<{display}> ({:#x}, {} bytes):", sp.addr, sp.size);
+                writeln!(out, "<{display}> ({:#x}, {} bytes):", sp.addr, sp.size)?;
                 let insns =
                     disassemble_range(img, sp.addr, sp.size).map_err(|e| e.to_string())?;
                 for insn in insns {
-                    println!("  {}", insn.format_disasm());
+                    writeln!(out, "  {}", insn.format_disasm())?;
                 }
             }
         }
@@ -160,22 +191,22 @@ fn run(args: &[String]) -> Result<(), String> {
                 .first()
                 .ok_or_else(|| "missing function name or address for `ir`".to_string())?;
             let span = engine.find_function(target).map_err(|e| e.to_string())?;
-            let sigs = engine.compute_internal_signatures();
+            let sigs = engine.compute_signatures_for(&span);
             let ir = engine
                 .lift_and_analyze(&span, &sigs)
                 .map_err(|e| e.to_string())?;
-            print!("{}", ir.format_ir());
+            write!(out, "{}", ir.format_ir())?;
         }
         "cfg" => {
             let target = rest
                 .first()
                 .ok_or_else(|| "missing function name or address for `cfg`".to_string())?;
             let span = engine.find_function(target).map_err(|e| e.to_string())?;
-            let sigs = engine.compute_internal_signatures();
+            let sigs = engine.compute_signatures_for(&span);
             let ir = engine
                 .lift_and_analyze(&span, &sigs)
                 .map_err(|e| e.to_string())?;
-            print!("{}", format_cfg_dot(&ir));
+            write!(out, "{}", format_cfg_dot(&ir))?;
         }
         "decompile" => {
             let mut show_all = false;
@@ -196,9 +227,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--headers" => opts.include_header_comment = true,
                     "--no-includes" => opts.emit_includes = false,
                     "--lang" => {
-                        let val = it
-                            .next()
-                            .ok_or_else(|| "missing language after `--lang` (c|cpp|auto)".to_string())?;
+                        let val = it.next().ok_or_else(|| {
+                            "missing language after `--lang` (c|cpp|auto)".to_string()
+                        })?;
                         lang_opt = parse_cli_lang(val)?;
                     }
                     "-o" | "--output" => {
@@ -208,7 +239,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         );
                     }
                     s if s.starts_with('-') => {
-                        return Err(format!("unknown option `{s}` for `decompile`"));
+                        return Err(format!("unknown option `{s}` for `decompile`").into());
                     }
                     s => target = Some(s),
                 }
@@ -226,7 +257,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 };
                 if let Some(t) = target {
                     let span = engine.find_function(t).map_err(|e| e.to_string())?;
-                    let sigs = engine.compute_internal_signatures();
+                    let sigs = engine.compute_signatures_for(&span);
                     let code = engine
                         .decompile_function(&span, &sigs, &opts)
                         .map_err(|e| e.to_string())?;
@@ -279,7 +310,7 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 let code = if let Some(t) = target {
                     let span = engine.find_function(t).map_err(|e| e.to_string())?;
-                    let sigs = engine.compute_internal_signatures();
+                    let sigs = engine.compute_signatures_for(&span);
                     engine
                         .decompile_function(&span, &sigs, &opts)
                         .map_err(|e| e.to_string())?
@@ -291,13 +322,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 match output {
                     Some(file) => std::fs::write(file, &code)
                         .map_err(|e| format!("failed to write `{file}`: {e}"))?,
-                    None => print!("{code}"),
+                    None => write!(out, "{code}")?,
                 }
             }
         }
         other => {
             print_usage();
-            return Err(format!("unknown command `{other}`"));
+            return Err(format!("unknown command `{other}`").into());
         }
     }
 

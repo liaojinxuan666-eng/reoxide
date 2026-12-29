@@ -244,11 +244,10 @@ fn decode_rv32(image: &BinaryImage, addr: u64, w: u32, raw: &[u8]) -> DecodedIns
             let imm_u = (b12 << 12) | (b11 << 11) | (b10_5 << 5) | (b4_1 << 1);
             let imm = sign_ext(imm_u, 13);
             let mut target = (addr as i64).wrapping_add(imm) as u64;
-            if let Some(rel) = image.relocation_at(addr) {
-                if let Some(ta) = rel.target_addr {
+            if let Some(rel) = image.relocation_at(addr)
+                && let Some(ta) = rel.target_addr {
                     target = ta;
                 }
-            }
             let (mnem, cmp_op) = match funct3 {
                 0 => ("beq", CmpOp::Eq),
                 1 => ("bne", CmpOp::Ne),
@@ -1292,11 +1291,10 @@ fn decode_rvc(image: &BinaryImage, addr: u64, h: u16, raw: &[u8]) -> DecodedInsn
             // C.J
             let imm = decode_cj_imm(h);
             let mut target = (addr as i64).wrapping_add(imm) as u64;
-            if let Some(rel) = image.relocation_at(addr) {
-                if let Some(ta) = rel.target_addr {
+            if let Some(rel) = image.relocation_at(addr)
+                && let Some(ta) = rel.target_addr {
                     target = ta;
                 }
-            }
             make(
                 "c.j",
                 format!("{target:#x}"),
@@ -1309,11 +1307,10 @@ fn decode_rvc(image: &BinaryImage, addr: u64, h: u16, raw: &[u8]) -> DecodedInsn
             // C.BEQZ / C.BNEZ
             let imm = decode_cb_imm(h);
             let mut target = (addr as i64).wrapping_add(imm) as u64;
-            if let Some(rel) = image.relocation_at(addr) {
-                if let Some(ta) = rel.target_addr {
+            if let Some(rel) = image.relocation_at(addr)
+                && let Some(ta) = rel.target_addr {
                     target = ta;
                 }
-            }
             let is_nz = f3 == 7;
             let cond = Expr::Compare {
                 op: if is_nz { CmpOp::Ne } else { CmpOp::Eq },

@@ -300,4 +300,38 @@ int main() {
     );
 }
 
+#[test]
+fn cli_broken_pipe_exits_cleanly() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
 
+    // Inspect the `reoxide` binary itself (many symbols) and close stdout after reading 1 line.
+    let reoxide = env!("CARGO_BIN_EXE_reoxide");
+    let mut child = Command::new(reoxide)
+        .args(["symbols", reoxide, "--all"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut first_line = String::new();
+    {
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        reader.read_line(&mut first_line).unwrap();
+        // Dropping `reader` / `stdout` closes the pipe early -> triggers EPIPE in child.
+    }
+    assert!(first_line.contains("ADDR"), "got: {first_line:?}");
+
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected clean exit on BrokenPipe, got {:?}, stderr: {stderr}",
+        out.status
+    );
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+        "unexpected panic on stderr: {stderr}"
+    );
+}

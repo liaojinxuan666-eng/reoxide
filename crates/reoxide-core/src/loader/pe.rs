@@ -30,7 +30,9 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
         return Err(Error::InvalidFormat("not a PE file".into()));
     }
     let pe_off = read_u32_le(bytes, 0x3C)? as usize;
-    if pe_off + 24 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+    if pe_off.checked_add(24).is_none_or(|e| e > bytes.len())
+        || &bytes[pe_off..pe_off + 4] != b"PE\0\0"
+    {
         return Err(Error::InvalidFormat("missing PE signature".into()));
     }
 
@@ -41,7 +43,11 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
     let opt_hdr_size = read_u16_le(bytes, coff_off + 16)? as usize;
 
     let opt_off = coff_off + 20;
-    if opt_off + opt_hdr_size > bytes.len() || opt_hdr_size < 24 {
+    if opt_off
+        .checked_add(opt_hdr_size)
+        .is_none_or(|e| e > bytes.len())
+        || opt_hdr_size < 24
+    {
         return Err(Error::InvalidFormat("truncated PE optional header".into()));
     }
 
@@ -69,10 +75,13 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
     };
 
     let sec_table_off = opt_off + opt_hdr_size;
-    let mut sections = Vec::with_capacity(num_sections);
+    let max_secs = bytes.len().saturating_sub(sec_table_off) / 40;
+    let mut sections = Vec::with_capacity(num_sections.min(max_secs));
     for i in 0..num_sections {
-        let base = sec_table_off + i * 40;
-        if base + 40 > bytes.len() {
+        let Some(base) = i.checked_mul(40).and_then(|o| sec_table_off.checked_add(o)) else {
+            break;
+        };
+        if base.checked_add(40).is_none_or(|e| e > bytes.len()) {
             break;
         }
         let name_bytes = &bytes[base..base + 8];
@@ -137,9 +146,9 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
     if num_rva_and_sizes > 0 && dd_off + 8 <= bytes.len() {
         let exp_rva = read_u32_le(bytes, dd_off)? as u64;
         let exp_size = read_u32_le(bytes, dd_off + 4)? as u64;
-        if exp_rva != 0 && exp_size != 0 {
-            if let Some(exp_off) = rva_to_offset(exp_rva) {
-                if exp_off + 40 <= bytes.len() {
+        if exp_rva != 0 && exp_size != 0
+            && let Some(exp_off) = rva_to_offset(exp_rva)
+                && exp_off + 40 <= bytes.len() {
                     let num_names = read_u32_le(bytes, exp_off + 24)? as usize;
                     let funcs_rva = read_u32_le(bytes, exp_off + 28)? as u64;
                     let names_rva = read_u32_le(bytes, exp_off + 32)? as u64;
@@ -177,16 +186,14 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
                         }
                     }
                 }
-            }
-        }
     }
 
     // Import Directory (index 1)
     let mut iat_to_sym: HashMap<u64, String> = HashMap::new();
     if num_rva_and_sizes > 1 && dd_off + 16 <= bytes.len() {
         let imp_rva = read_u32_le(bytes, dd_off + 8)? as u64;
-        if imp_rva != 0 {
-            if let Some(mut desc_off) = rva_to_offset(imp_rva) {
+        if imp_rva != 0
+            && let Some(mut desc_off) = rva_to_offset(imp_rva) {
                 while desc_off + 20 <= bytes.len() {
                     let orig_first_thunk = read_u32_le(bytes, desc_off)? as u64;
                     let name_rva = read_u32_le(bytes, desc_off + 12)? as u64;
@@ -219,8 +226,8 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
                             let iat_va = image_base
                                 .wrapping_add(first_thunk)
                                 .wrapping_add(idx * stride as u64);
-                            if !is_ordinal {
-                                if let Some(hint_off) = rva_to_offset(val & 0x7FFF_FFFF) {
+                            if !is_ordinal
+                                && let Some(hint_off) = rva_to_offset(val & 0x7FFF_FFFF) {
                                     let fn_name = read_cstr_from_table(bytes, hint_off + 2);
                                     if !fn_name.is_empty() {
                                         iat_to_sym.insert(iat_va, fn_name.clone());
@@ -234,7 +241,6 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
                                         });
                                     }
                                 }
-                            }
                             thunk_off += stride;
                             idx += 1;
                         }
@@ -242,7 +248,6 @@ pub fn parse_pe(bytes: &[u8]) -> Result<BinaryImage> {
                     desc_off += 20;
                 }
             }
-        }
     }
 
     // Resolve x86-64 import jump thunks (`ff 25 <disp32>` -> IAT slot).
@@ -349,7 +354,10 @@ pub fn parse_coff(bytes: &[u8]) -> Result<BinaryImage> {
         });
     }
 
-    let strtab_off = symtab_off + num_syms * 18;
+    let strtab_off = num_syms
+        .checked_mul(18)
+        .and_then(|o| symtab_off.checked_add(o))
+        .unwrap_or(bytes.len());
     let strtab = if strtab_off < bytes.len() {
         &bytes[strtab_off..]
     } else {
@@ -360,8 +368,10 @@ pub fn parse_coff(bytes: &[u8]) -> Result<BinaryImage> {
     let mut coff_sym_names: HashMap<usize, (String, Option<u64>)> = HashMap::new();
     let mut idx = 0;
     while idx < num_syms {
-        let base = symtab_off + idx * 18;
-        if base + 18 > bytes.len() {
+        let Some(base) = idx.checked_mul(18).and_then(|o| symtab_off.checked_add(o)) else {
+            break;
+        };
+        if base.checked_add(18).is_none_or(|e| e > bytes.len()) {
             break;
         }
         let zeroes = read_u32_le(bytes, base)?;

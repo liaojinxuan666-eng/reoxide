@@ -1,7 +1,7 @@
 use crate::cfg::dom::{DomInfo, NaturalLoop};
 use crate::ir::{BinOp, CmpOp, Expr, IrFunction, IrStmt, Terminator, VarId};
 use crate::structuring::{body_always_exits, CStmt};
-use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy)]
 struct LoopContext {
@@ -14,8 +14,13 @@ struct LoopContext {
 /// `switch`, short-circuit `&&`/`||`, and idiomatic compound operators.
 pub fn structure_function(func: &IrFunction) -> Vec<CStmt> {
     let dom = DomInfo::compute(func);
-    let mut visited = BTreeSet::new();
+    let mut visited = HashSet::with_capacity(func.blocks.len());
     let mut ast = structure_region(func, &dom, func.entry, None, None, &mut visited, 0);
+
+    // Strip provisional block labels unless targeted by an emitted `goto`, before AST refinements run.
+    let mut goto_targets = HashSet::new();
+    collect_goto_targets(&ast, &mut goto_targets);
+    prune_unused_labels(&mut ast, &goto_targets);
 
     // Run high-level AST refinements to fixed point for idiomatic human-like C.
     for _ in 0..4 {
@@ -28,19 +33,77 @@ pub fn structure_function(func: &IrFunction) -> Vec<CStmt> {
     ast
 }
 
+fn collect_goto_targets(stmts: &[CStmt], out: &mut HashSet<u64>) {
+    for st in stmts {
+        match st {
+            CStmt::Goto(addr) => {
+                out.insert(*addr);
+            }
+            CStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_goto_targets(then_body, out);
+                collect_goto_targets(else_body, out);
+            }
+            CStmt::While { body, .. } | CStmt::DoWhile { body, .. } | CStmt::For { body, .. } => {
+                collect_goto_targets(body, out);
+            }
+            CStmt::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    collect_goto_targets(b, out);
+                }
+                if let Some(d) = default {
+                    collect_goto_targets(d, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prune_unused_labels(stmts: &mut Vec<CStmt>, targets: &HashSet<u64>) {
+    stmts.retain(|st| !matches!(st, CStmt::Label(addr) if !targets.contains(addr)));
+    for st in stmts.iter_mut() {
+        match st {
+            CStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_unused_labels(then_body, targets);
+                prune_unused_labels(else_body, targets);
+            }
+            CStmt::While { body, .. } | CStmt::DoWhile { body, .. } | CStmt::For { body, .. } => {
+                prune_unused_labels(body, targets);
+            }
+            CStmt::Switch { cases, default, .. } => {
+                for (_, b) in cases {
+                    prune_unused_labels(b, targets);
+                }
+                if let Some(d) = default {
+                    prune_unused_labels(d, targets);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn structure_region(
     func: &IrFunction,
     dom: &DomInfo,
     start: u64,
     stop: Option<u64>,
     loop_ctx: Option<LoopContext>,
-    visited: &mut BTreeSet<u64>,
+    visited: &mut HashSet<u64>,
     depth: usize,
 ) -> Vec<CStmt> {
     let mut out = Vec::new();
     let mut cur = start;
 
-    if depth > 64 {
+    if depth > 128 {
         out.push(CStmt::Goto(cur));
         return out;
     }
@@ -65,9 +128,10 @@ fn structure_region(
 
         // Check if `cur` is a natural loop header we haven't entered yet!
         if let Some(lp) = dom.loop_at(cur) {
-            let entering_new_loop = loop_ctx.map_or(true, |lc| lc.header != cur);
+            let entering_new_loop = loop_ctx.is_none_or(|lc| lc.header != cur);
             if entering_new_loop && !visited.contains(&cur) {
                 visited.insert(cur);
+                out.push(CStmt::Label(cur));
                 let (loop_stmt, next_after) =
                     structure_loop(func, dom, lp, stop, visited, depth + 1);
                 out.push(loop_stmt);
@@ -80,9 +144,9 @@ fn structure_region(
             }
         }
 
-        // Prevent infinite recursion on irreducible/shared tail blocks.
+        // Prevent infinite recursion and exponential duplication on shared/irreducible blocks.
         if !visited.insert(cur) {
-            // If it's a tiny return-only block (e.g. `return 0;` or `return res;`), duplicate it cleanly instead of emitting a goto!
+            // Duplicate tiny terminal blocks (e.g. `return 0;` or panic calls) cleanly instead of emitting a goto.
             if is_tiny_terminal_block(blk) {
                 emit_block_stmts(&blk.stmts, &mut out);
                 if let Terminator::Return(ref e) = blk.term {
@@ -93,6 +157,7 @@ fn structure_region(
             }
             break;
         }
+        out.push(CStmt::Label(cur));
 
         // Check for short-circuit `&&` / `||` branch chains before emitting block statements.
         if let Some((combined_cond, true_t, false_t, consumed)) =
@@ -102,7 +167,8 @@ fn structure_region(
             for cb in consumed {
                 visited.insert(cb);
             }
-            let merge = find_branch_merge(func, dom, cur, true_t, false_t, stop, loop_ctx);
+            let merge =
+                find_branch_merge(func, dom, cur, true_t, false_t, stop, loop_ctx, visited);
             emit_structured_branch(
                 func,
                 dom,
@@ -116,13 +182,12 @@ fn structure_region(
                 depth,
                 &mut out,
             );
-            if let Some(m) = merge {
-                if Some(m) != stop
-                    && loop_ctx.map_or(true, |lc| m != lc.header && Some(m) != lc.exit)
-                {
-                    cur = m;
-                    continue;
-                }
+            if let Some(m) = merge
+                && Some(m) != stop
+                && loop_ctx.is_none_or(|lc| m != lc.header && Some(m) != lc.exit)
+            {
+                cur = m;
+                continue;
             }
             break;
         }
@@ -138,8 +203,16 @@ fn structure_region(
                 true_target,
                 false_target,
             } => {
-                let merge =
-                    find_branch_merge(func, dom, cur, *true_target, *false_target, stop, loop_ctx);
+                let merge = find_branch_merge(
+                    func,
+                    dom,
+                    cur,
+                    *true_target,
+                    *false_target,
+                    stop,
+                    loop_ctx,
+                    visited,
+                );
                 emit_structured_branch(
                     func,
                     dom,
@@ -153,13 +226,12 @@ fn structure_region(
                     depth,
                     &mut out,
                 );
-                if let Some(m) = merge {
-                    if Some(m) != stop
-                        && loop_ctx.map_or(true, |lc| m != lc.header && Some(m) != lc.exit)
-                    {
-                        cur = m;
-                        continue;
-                    }
+                if let Some(m) = merge
+                    && Some(m) != stop
+                    && loop_ctx.is_none_or(|lc| m != lc.header && Some(m) != lc.exit)
+                {
+                    cur = m;
+                    continue;
                 }
                 break;
             }
@@ -172,8 +244,7 @@ fn structure_region(
                 let branch_stop = merge.or(stop);
                 // Group case values that jump to the exact same target block (`case 6: case 7:`).
                 let mut target_order: Vec<u64> = Vec::new();
-                let mut target_vals: std::collections::HashMap<u64, Vec<i64>> =
-                    std::collections::HashMap::new();
+                let mut target_vals: HashMap<u64, Vec<i64>> = HashMap::new();
                 for &(val, target) in cases {
                     if !target_vals.contains_key(&target) {
                         target_order.push(target);
@@ -182,53 +253,46 @@ fn structure_region(
                 }
 
                 let mut grouped: Vec<(Vec<i64>, Vec<CStmt>)> = Vec::new();
-                let mut union_vis = visited.clone();
                 for target in target_order {
                     let vals = target_vals.remove(&target).unwrap_or_default();
-                    let mut case_vis = visited.clone();
                     let body = structure_region(
                         func,
                         dom,
                         target,
                         branch_stop,
                         loop_ctx,
-                        &mut case_vis,
+                        visited,
                         depth + 1,
                     );
-                    union_vis.extend(case_vis);
                     grouped.push((vals, body));
                 }
                 let def_body = default.and_then(|d| {
                     if Some(d) == merge {
                         None
                     } else {
-                        let mut def_vis = visited.clone();
                         let b = structure_region(
                             func,
                             dom,
                             d,
                             branch_stop,
                             loop_ctx,
-                            &mut def_vis,
+                            visited,
                             depth + 1,
                         );
-                        union_vis.extend(def_vis);
                         Some(b)
                     }
                 });
-                *visited = union_vis;
                 out.push(CStmt::Switch {
                     expr: expr.clone(),
                     cases: grouped,
                     default: def_body,
                 });
-                if let Some(m) = merge {
-                    if Some(m) != stop
-                        && loop_ctx.map_or(true, |lc| m != lc.header && Some(m) != lc.exit)
-                    {
-                        cur = m;
-                        continue;
-                    }
+                if let Some(m) = merge
+                    && Some(m) != stop
+                    && loop_ctx.is_none_or(|lc| m != lc.header && Some(m) != lc.exit)
+                {
+                    cur = m;
+                    continue;
                 }
                 break;
             }
@@ -250,7 +314,7 @@ fn structure_loop(
     dom: &DomInfo,
     lp: &NaturalLoop,
     outer_stop: Option<u64>,
-    visited: &mut BTreeSet<u64>,
+    visited: &mut HashSet<u64>,
     depth: usize,
 ) -> (CStmt, Option<u64>) {
     let h = lp.header;
@@ -264,8 +328,8 @@ fn structure_loop(
     };
 
     // Case 1: Single-block do-while loop (`h` branches directly back to `h` or exits!).
-    if lp.body.len() == 1 {
-        if let Terminator::Branch {
+    if lp.body.len() == 1
+        && let Terminator::Branch {
             cond,
             true_target,
             false_target,
@@ -294,11 +358,10 @@ fn structure_loop(
                 );
             }
         }
-    }
 
     // Case 2: Classic pre-tested `while` loop (`h` has no stmts and branches into body vs exit).
-    if header_blk.stmts.is_empty() {
-        if let Terminator::Branch {
+    if header_blk.stmts.is_empty()
+        && let Terminator::Branch {
             cond,
             true_target,
             false_target,
@@ -341,13 +404,12 @@ fn structure_loop(
                 );
             }
         }
-    }
 
     // Case 3: Multi-block post-tested `do-while` loop (unique latch ending in cond branch to `h` vs `loop_exit`).
     if lp.latches.len() == 1 && lp.latches[0] != h {
         let latch = lp.latches[0];
-        if let Some(latch_blk) = func.blocks.get(&latch) {
-            if let Terminator::Branch {
+        if let Some(latch_blk) = func.blocks.get(&latch)
+            && let Terminator::Branch {
                 cond,
                 true_target,
                 false_target,
@@ -391,6 +453,7 @@ fn structure_loop(
                                 *hf,
                                 Some(latch),
                                 Some(inner_ctx),
+                                visited,
                             );
                             emit_structured_branch(
                                 func,
@@ -405,18 +468,20 @@ fn structure_loop(
                                 depth + 1,
                                 &mut body,
                             );
-                            if let Some(m) = merge {
-                                if m != latch && Some(m) != loop_exit && m != h {
-                                    body.extend(structure_region(
-                                        func,
-                                        dom,
-                                        m,
-                                        Some(latch),
-                                        Some(inner_ctx),
-                                        visited,
-                                        depth + 1,
-                                    ));
-                                }
+                            if let Some(m) = merge
+                                && m != latch
+                                && Some(m) != loop_exit
+                                && m != h
+                            {
+                                body.extend(structure_region(
+                                    func,
+                                    dom,
+                                    m,
+                                    Some(latch),
+                                    Some(inner_ctx),
+                                    visited,
+                                    depth + 1,
+                                ));
                             }
                         }
                         _ => {}
@@ -432,7 +497,6 @@ fn structure_loop(
                     );
                 }
             }
-        }
     }
 
     // Case 4: General loop -> `while (1)` with structured body + `break` / `continue`.
@@ -486,8 +550,16 @@ fn structure_loop(
                     depth + 1,
                 ));
             } else {
-                let merge =
-                    find_branch_merge(func, dom, h, *true_target, *false_target, Some(h), Some(inner_ctx));
+                let merge = find_branch_merge(
+                    func,
+                    dom,
+                    h,
+                    *true_target,
+                    *false_target,
+                    Some(h),
+                    Some(inner_ctx),
+                    visited,
+                );
                 emit_structured_branch(
                     func,
                     dom,
@@ -501,18 +573,19 @@ fn structure_loop(
                     depth + 1,
                     &mut body,
                 );
-                if let Some(m) = merge {
-                    if m != h && Some(m) != loop_exit {
-                        body.extend(structure_region(
-                            func,
-                            dom,
-                            m,
-                            Some(h),
-                            Some(inner_ctx),
-                            visited,
-                            depth + 1,
-                        ));
-                    }
+                if let Some(m) = merge
+                    && m != h
+                    && Some(m) != loop_exit
+                {
+                    body.extend(structure_region(
+                        func,
+                        dom,
+                        m,
+                        Some(h),
+                        Some(inner_ctx),
+                        visited,
+                        depth + 1,
+                    ));
                 }
             }
         }
@@ -561,14 +634,15 @@ fn pick_loop_exit(
             }
         }
     }
-    if let Some(ipd) = dom.immediate_post_dom(lp.header) {
-        if !lp.body.contains(&ipd) {
-            return Some(ipd);
-        }
+    if let Some(ipd) = dom.immediate_post_dom(lp.header)
+        && !lp.body.contains(&ipd)
+    {
+        return Some(ipd);
     }
     lp.exits.iter().next().copied()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_branch_merge(
     func: &IrFunction,
     dom: &DomInfo,
@@ -577,6 +651,7 @@ fn find_branch_merge(
     f: u64,
     stop: Option<u64>,
     loop_ctx: Option<LoopContext>,
+    visited: &HashSet<u64>,
 ) -> Option<u64> {
     if t == f {
         return Some(t);
@@ -595,19 +670,133 @@ fn find_branch_merge(
     // Immediate post-dominator is the canonical merge point!
     if let Some(ipd) = dom.immediate_post_dom(cur) {
         // Don't pick a merge outside a loop if we're structuring inside a loop.
-        if let Some(lc) = loop_ctx {
-            if let Some(lp) = dom.loop_at(lc.header) {
-                if !lp.body.contains(&ipd) {
-                    return lc.exit;
-                }
-            }
+        if let Some(lc) = loop_ctx
+            && let Some(lp) = dom.loop_at(lc.header)
+            && !lp.body.contains(&ipd)
+        {
+            return lc.exit;
         }
-        // Only merge at `ipd` if at least one branch isn't already `ipd` or both can reach `ipd`.
         if func.blocks.contains_key(&ipd) {
             return Some(ipd);
         }
     }
+    // Fallback when one arm can panic/return early (making ipdom == VIRTUAL_EXIT):
+    // find the earliest common non-terminal continuation reachable from both arms.
+    if let Some(m) = find_common_merge_fallback(func, dom, t, f, stop, loop_ctx, visited) {
+        return Some(m);
+    }
     stop
+}
+
+fn find_common_merge_fallback(
+    func: &IrFunction,
+    dom: &DomInfo,
+    t: u64,
+    f: u64,
+    stop: Option<u64>,
+    loop_ctx: Option<LoopContext>,
+    visited: &HashSet<u64>,
+) -> Option<u64> {
+    const MAX_SCAN: usize = 256;
+    let loop_body = loop_ctx.and_then(|lc| dom.loop_at(lc.header)).map(|lp| &lp.body);
+    let is_boundary = |b: u64| -> bool {
+        Some(b) == stop
+            || visited.contains(&b)
+            || loop_ctx.is_some_and(|lc| b == lc.header || Some(b) == lc.exit)
+            || loop_body.is_some_and(|body| !body.contains(&b))
+    };
+    if is_boundary(t) || is_boundary(f) {
+        return None;
+    }
+    // Fast-path O(1) rejection for early-return / panic branches (no successors -> cannot merge).
+    let has_succs = |b: u64| {
+        func.blocks.get(&b).is_some_and(|blk| {
+            !matches!(
+                blk.term,
+                Terminator::Return(_) | Terminator::Unreachable | Terminator::IndirectJump(_)
+            )
+        })
+    };
+    if !has_succs(t) || !has_succs(f) {
+        return None;
+    }
+
+    let collect_reach = |start: u64| -> HashSet<u64> {
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(start);
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            if seen.len() >= MAX_SCAN {
+                break;
+            }
+            if let Some(blk) = func.blocks.get(&u) {
+                for s in blk.term.successors() {
+                    if !is_boundary(s) && func.blocks.contains_key(&s) && seen.insert(s) {
+                        q.push_back(s);
+                    }
+                }
+            }
+        }
+        seen
+    };
+
+    let reach_t = collect_reach(t);
+    let reach_f = collect_reach(f);
+
+    let mut candidates: Vec<(usize, u64)> = reach_t
+        .intersection(&reach_f)
+        .copied()
+        .filter(|&m| {
+            func.blocks
+                .get(&m)
+                .is_some_and(|blk| !is_tiny_terminal_block(blk))
+        })
+        .map(|m| (dom.rpo_index(m).unwrap_or(usize::MAX), m))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if stop.is_none() {
+        return candidates.into_iter().min_by_key(|&(r, _)| r).map(|(_, m)| m);
+    }
+
+    candidates.sort_unstable_by_key(|&(r, _)| r);
+    let Some(s_stop) = stop else {
+        return Some(candidates[0].1);
+    };
+
+    let can_bypass = |start: u64, m: u64| -> bool {
+        if start == m {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut q = VecDeque::new();
+        seen.insert(start);
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            if seen.len() >= MAX_SCAN {
+                return true;
+            }
+            if let Some(b) = func.blocks.get(&u) {
+                for nxt in b.term.successors() {
+                    if nxt == s_stop {
+                        return true;
+                    }
+                    if nxt == m || is_boundary(nxt) {
+                        continue;
+                    }
+                    if func.blocks.contains_key(&nxt) && seen.insert(nxt) {
+                        q.push_back(nxt);
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    // Only probe the earliest few RPO join points (avoiding O(|reach| * MAX_SCAN) work).
+    candidates.iter().take(4).map(|&(_, m)| m).find(|&m| !can_bypass(t, m) && !can_bypass(f, m))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,7 +809,7 @@ fn emit_structured_branch(
     merge: Option<u64>,
     stop: Option<u64>,
     loop_ctx: Option<LoopContext>,
-    visited: &mut BTreeSet<u64>,
+    visited: &mut HashSet<u64>,
     depth: usize,
     out: &mut Vec<CStmt>,
 ) {
@@ -628,17 +817,15 @@ fn emit_structured_branch(
 
     // If `true_target == merge`, invert condition so `then` has the real body and `else` is empty!
     if Some(true_target) == merge && Some(false_target) != merge {
-        let mut sub_vis = visited.clone();
         let then_body = structure_region(
             func,
             dom,
             false_target,
             branch_stop,
             loop_ctx,
-            &mut sub_vis,
+            visited,
             depth + 1,
         );
-        visited.extend(sub_vis);
         out.push(CStmt::If {
             cond: cond.negate_cond(),
             then_body,
@@ -648,17 +835,15 @@ fn emit_structured_branch(
     }
 
     if Some(false_target) == merge && Some(true_target) != merge {
-        let mut sub_vis = visited.clone();
         let then_body = structure_region(
             func,
             dom,
             true_target,
             branch_stop,
             loop_ctx,
-            &mut sub_vis,
+            visited,
             depth + 1,
         );
-        visited.extend(sub_vis);
         out.push(CStmt::If {
             cond,
             then_body,
@@ -667,29 +852,25 @@ fn emit_structured_branch(
         return;
     }
 
-    // Both branches have real code; structure both independently with shared outer visited!
-    let mut vis_t = visited.clone();
+    // Both branches have real code; share `visited` so every block is structured at most once (O(V+E)).
     let then_body = structure_region(
         func,
         dom,
         true_target,
         branch_stop,
         loop_ctx,
-        &mut vis_t,
+        visited,
         depth + 1,
     );
-    let mut vis_f = visited.clone();
     let else_body = structure_region(
         func,
         dom,
         false_target,
         branch_stop,
         loop_ctx,
-        &mut vis_f,
+        visited,
         depth + 1,
     );
-    visited.extend(vis_t);
-    visited.extend(vis_f);
 
     if then_body.is_empty() && !else_body.is_empty() {
         out.push(CStmt::If {
@@ -722,9 +903,9 @@ fn try_collapse_short_circuit(
     };
 
     // Pattern 1: `t1` is a pure-branch block sharing `f1` (=> `c1 && c2`) or sharing `t2`!
-    if let Some(b2) = func.blocks.get(t1) {
-        if b2.stmts.is_empty() {
-            if let Terminator::Branch {
+    if let Some(b2) = func.blocks.get(t1)
+        && b2.stmts.is_empty()
+            && let Terminator::Branch {
                 cond: c2,
                 true_target: t2,
                 false_target: f2,
@@ -749,13 +930,11 @@ fn try_collapse_short_circuit(
                     return Some((combined, *f2, *f1, vec![*t1]));
                 }
             }
-        }
-    }
 
     // Pattern 2: `f1` is a pure-branch block sharing `t1` (=> `c1 || c2`)!
-    if let Some(b2) = func.blocks.get(f1) {
-        if b2.stmts.is_empty() {
-            if let Terminator::Branch {
+    if let Some(b2) = func.blocks.get(f1)
+        && b2.stmts.is_empty()
+            && let Terminator::Branch {
                 cond: c2,
                 true_target: t2,
                 false_target: f2,
@@ -780,14 +959,12 @@ fn try_collapse_short_circuit(
                     return Some((combined, *t1, *t2, vec![*f1]));
                 }
             }
-        }
-    }
 
     None
 }
 
 fn is_tiny_terminal_block(blk: &crate::ir::IrBlock) -> bool {
-    matches!(blk.term, Terminator::Return(_)) && blk.stmts.len() <= 2
+    matches!(blk.term, Terminator::Return(_) | Terminator::Unreachable) && blk.stmts.len() <= 2
 }
 
 fn emit_block_stmts(stmts: &[IrStmt], out: &mut Vec<CStmt>) {
@@ -894,36 +1071,39 @@ fn refine_stmts(stmts: Vec<CStmt>, func: &IrFunction) -> Vec<CStmt> {
 
 fn collapse_assign_compound(stmts: Vec<CStmt>) -> Vec<CStmt> {
     let mut out: Vec<CStmt> = Vec::with_capacity(stmts.len());
-    let mut i = 0;
-    while i < stmts.len() {
-        if i + 1 < stmts.len() {
-            if let (
-                CStmt::Assign { dst: d1, value: e1 },
-                CStmt::CompoundAssign {
+    let mut q: VecDeque<CStmt> = stmts.into();
+    while let Some(first) = q.pop_front() {
+        let can_fold = matches!(
+            (&first, q.front()),
+            (
+                CStmt::Assign { dst: d1, .. },
+                Some(CStmt::CompoundAssign {
                     dst: d2,
-                    op,
                     value: e2,
-                },
-            ) = (&stmts[i], &stmts[i + 1])
+                    ..
+                })
+            ) if d1 == d2 && !e2.references_var(*d1)
+        );
+        if can_fold {
+            if let (
+                CStmt::Assign { dst, value: e1 },
+                Some(CStmt::CompoundAssign { op, value: e2, .. }),
+            ) = (first, q.pop_front())
             {
-                if d1 == d2 && !e2.references_var(*d1) {
-                    let bits = e1.bits().max(e2.bits());
-                    out.push(CStmt::Assign {
-                        dst: *d1,
-                        value: Expr::Binary {
-                            op: *op,
-                            lhs: Box::new(e1.clone()),
-                            rhs: Box::new(e2.clone()),
-                            bits,
-                        },
-                    });
-                    i += 2;
-                    continue;
-                }
+                let bits = e1.bits().max(e2.bits());
+                out.push(CStmt::Assign {
+                    dst,
+                    value: Expr::Binary {
+                        op,
+                        lhs: Box::new(e1),
+                        rhs: Box::new(e2),
+                        bits,
+                    },
+                });
             }
+            continue;
         }
-        out.push(stmts[i].clone());
-        i += 1;
+        out.push(first);
     }
     out
 }
@@ -1052,20 +1232,17 @@ fn refine_single_stmt(stmt: CStmt, func: &IrFunction) -> Refined {
             }
 
             // Classic GCC/Clang loop inversion: `if (cond) { do { body } while (cond); }` -> `while (cond) { body }`!
-            if else_body.is_empty() && then_body.len() == 1 {
-                if let CStmt::DoWhile {
+            if else_body.is_empty() && then_body.len() == 1
+                && let CStmt::DoWhile {
                     body,
                     cond: dw_cond,
                 } = &then_body[0]
-                {
-                    if *dw_cond == cond {
+                    && *dw_cond == cond {
                         return Refined::One(CStmt::While {
                             cond,
                             body: body.clone(),
                         });
                     }
-                }
-            }
 
             // Flatten `else` after early return / break / continue to avoid staircase indentation!
             if !else_body.is_empty() && body_always_exits(&then_body) {
@@ -1104,8 +1281,7 @@ fn refine_single_stmt(stmt: CStmt, func: &IrFunction) -> Refined {
                     then_body,
                     else_body,
                 }) = body.first()
-                {
-                    if else_body.is_empty()
+                    && else_body.is_empty()
                         && then_body.len() == 1
                         && matches!(then_body[0], CStmt::Break)
                     {
@@ -1116,14 +1292,12 @@ fn refine_single_stmt(stmt: CStmt, func: &IrFunction) -> Refined {
                             body: rest,
                         });
                     }
-                }
                 if let Some(CStmt::If {
                     cond: exit_c,
                     then_body,
                     else_body,
                 }) = body.last()
-                {
-                    if else_body.is_empty()
+                    && else_body.is_empty()
                         && then_body.len() == 1
                         && matches!(then_body[0], CStmt::Break)
                     {
@@ -1134,7 +1308,6 @@ fn refine_single_stmt(stmt: CStmt, func: &IrFunction) -> Refined {
                             cond: new_cond,
                         });
                     }
-                }
             }
 
             Refined::One(CStmt::While { cond, body })
@@ -1192,103 +1365,107 @@ fn refine_single_stmt(stmt: CStmt, func: &IrFunction) -> Refined {
 /// - `if (bound_guard) { i = 0; do { body...; i++; } while (i < bound); }`
 fn synthesize_for_loops(stmts: Vec<CStmt>) -> Vec<CStmt> {
     let mut out: Vec<CStmt> = Vec::with_capacity(stmts.len());
-    let mut i = 0;
-    while i < stmts.len() {
+    let mut q: VecDeque<CStmt> = stmts.into();
+    while let Some(first) = q.pop_front() {
         // Pattern 1: `init` immediately followed by `while (cond) { ...; step; }`
-        if i + 1 < stmts.len() {
-            if let (Some(init_var), CStmt::While { cond, body }) =
-                (assigned_var(&stmts[i]), &stmts[i + 1])
+        let p1_match = matches!(
+            (assigned_var(&first), q.front()),
+            (Some(init_var), Some(CStmt::While { cond, body }))
+                if cond.references_var(init_var)
+                    && body.last().is_some_and(|last| {
+                        step_var(last) == Some(init_var)
+                            && !contains_continue(&body[..body.len() - 1])
+                    })
+        );
+        if p1_match {
+            if let Some(CStmt::While { cond, mut body }) = q.pop_front()
+                && let Some(step_stmt) = body.pop()
             {
-                if cond.references_var(init_var) {
-                    if let Some(last) = body.last() {
-                        if step_var(last) == Some(init_var) && !contains_continue(&body[..body.len() - 1])
-                        {
-                            let init_stmt = stmts[i].clone();
-                            let step_stmt = last.clone();
-                            let new_body = body[..body.len() - 1].to_vec();
-                            out.push(CStmt::For {
-                                init: Some(Box::new(init_stmt)),
-                                cond: cond.clone(),
-                                step: Some(Box::new(step_stmt)),
-                                body: new_body,
-                            });
-                            i += 2;
-                            continue;
-                        }
-                    }
-                }
+                out.push(CStmt::For {
+                    init: Some(Box::new(first)),
+                    cond,
+                    step: Some(Box::new(step_stmt)),
+                    body,
+                });
             }
+            continue;
         }
 
         // Pattern 2: `while (cond) { body...; step; }` where `init` appeared 1-2 statements earlier
         // (e.g., `sum = 0; i = 0; while (i < n)` — handled by Pattern 1, OR `i = 0; sum = 0; while (i < n)`!)
-        if let CStmt::While { cond, body } = &stmts[i] {
-            if let Some(last) = body.last() {
-                if let Some(sv) = step_var(last) {
-                    if cond.references_var(sv) && !contains_continue(&body[..body.len() - 1]) {
-                        // Look back up to 2 statements in `out` for an independent `sv = init`!
-                        let found_pos = find_recent_init(&out, sv);
-                        if let Some(pos) = found_pos {
-                            let init_stmt = out.remove(pos);
-                            let step_stmt = last.clone();
-                            let new_body = body[..body.len() - 1].to_vec();
-                            out.push(CStmt::For {
-                                init: Some(Box::new(init_stmt)),
-                                cond: cond.clone(),
-                                step: Some(Box::new(step_stmt)),
-                                body: new_body,
-                            });
-                            i += 1;
-                            continue;
-                        }
-                    }
-                }
+        let p2_pos = if let CStmt::While { cond, body } = &first
+            && let Some(last) = body.last()
+            && let Some(sv) = step_var(last)
+            && cond.references_var(sv)
+            && !contains_continue(&body[..body.len() - 1])
+        {
+            find_recent_init(&out, sv)
+        } else {
+            None
+        };
+        if let Some(pos) = p2_pos {
+            if let CStmt::While { cond, mut body } = first
+                && let Some(step_stmt) = body.pop()
+            {
+                let init_stmt = out.remove(pos);
+                out.push(CStmt::For {
+                    init: Some(Box::new(init_stmt)),
+                    cond,
+                    step: Some(Box::new(step_stmt)),
+                    body,
+                });
             }
+            continue;
         }
 
         // Pattern 3: GCC/Clang `-O1`/`-O2` guarded loop:
         // `if (n > 0) { sum = 0; i = 0; do { ...; i++; } while (i < n); }` or
         // `if (n > 0) { i = 0; do { ...; i++; } while (i < n); }`
-        if let CStmt::If {
-            cond: guard_c,
-            then_body,
-            else_body,
-        } = &stmts[i]
-        {
-            if else_body.is_empty() && then_body.len() == 2 {
-                if let (
-                    CStmt::Assign {
-                        dst: init_v,
-                        value: Expr::IntLit { value: 0, .. },
-                    },
-                    CStmt::DoWhile {
-                        body: dw_body,
-                        cond: dw_cond,
-                    },
-                ) = (&then_body[0], &then_body[1])
-                {
-                    if guard_matches_zero_started_loop(guard_c, dw_cond, *init_v) {
-                        if let Some(last) = dw_body.last() {
-                            if step_var(last) == Some(*init_v)
+        let p3_match = matches!(
+            &first,
+            CStmt::If {
+                cond: guard_c,
+                then_body,
+                else_body,
+            } if else_body.is_empty()
+                && then_body.len() == 2
+                && matches!(
+                    (&then_body[0], &then_body[1]),
+                    (
+                        CStmt::Assign {
+                            dst: init_v,
+                            value: Expr::IntLit { value: 0, .. },
+                        },
+                        CStmt::DoWhile {
+                            body: dw_body,
+                            cond: dw_cond,
+                        },
+                    ) if guard_matches_zero_started_loop(guard_c, dw_cond, *init_v)
+                        && dw_body.last().is_some_and(|last| {
+                            step_var(last) == Some(*init_v)
                                 && !contains_continue(&dw_body[..dw_body.len() - 1])
-                            {
-                                out.push(CStmt::For {
-                                    init: Some(Box::new(then_body[0].clone())),
-                                    cond: dw_cond.clone(),
-                                    step: Some(Box::new(last.clone())),
-                                    body: dw_body[..dw_body.len() - 1].to_vec(),
-                                });
-                                i += 1;
-                                continue;
-                            }
-                        }
-                    }
+                        })
+                )
+        );
+        if p3_match {
+            if let CStmt::If { mut then_body, .. } = first {
+                let mut it = then_body.drain(..);
+                if let (Some(init_stmt), Some(CStmt::DoWhile { mut body, cond })) =
+                    (it.next(), it.next())
+                    && let Some(step_stmt) = body.pop()
+                {
+                    out.push(CStmt::For {
+                        init: Some(Box::new(init_stmt)),
+                        cond,
+                        step: Some(Box::new(step_stmt)),
+                        body,
+                    });
                 }
             }
+            continue;
         }
 
-        out.push(stmts[i].clone());
-        i += 1;
+        out.push(first);
     }
     out
 }
@@ -1331,16 +1508,15 @@ fn collapse_guarded_early_return_loops(stmts: Vec<CStmt>) -> Vec<CStmt> {
         // Pattern A0 (GCC -O2 while-loop inversion, e.g. `list_sum`):
         // `if (head == NULL) return sum; do { body } while (head != NULL); return sum;`
         // -> `while (head != NULL) { body } return sum;`!
-        if k + 2 < stmts.len() {
-            if let (
+        if k + 2 < stmts.len()
+            && let (
                 CStmt::DoWhile {
                     body: dw_body,
                     cond: dw_cond,
                 },
                 CStmt::Return(Some(final_ret)),
             ) = (&stmts[k + 1], &stmts[k + 2])
-            {
-                if early_ret_val == final_ret && guard_cond.negate_cond() == *dw_cond {
+                && early_ret_val == final_ret && guard_cond.negate_cond() == *dw_cond {
                     let mut result = Vec::new();
                     result.extend_from_slice(&stmts[..k]);
                     result.push(CStmt::While {
@@ -1350,16 +1526,19 @@ fn collapse_guarded_early_return_loops(stmts: Vec<CStmt>) -> Vec<CStmt> {
                     result.extend_from_slice(&stmts[k + 2..]);
                     return result;
                 }
-            }
-        }
         // Find the `DoWhile` within next 1..=3 statements.
         let mut dw_idx = None;
-        for j in (k + 1)..(k + 4).min(stmts.len()) {
-            if matches!(stmts[j], CStmt::DoWhile { .. }) {
+        for (j, st) in stmts
+            .iter()
+            .enumerate()
+            .take((k + 4).min(stmts.len()))
+            .skip(k + 1)
+        {
+            if matches!(st, CStmt::DoWhile { .. }) {
                 dw_idx = Some(j);
                 break;
             }
-            if !matches!(stmts[j], CStmt::Assign { .. }) {
+            if !matches!(st, CStmt::Assign { .. }) {
                 break;
             }
         }
@@ -1377,8 +1556,8 @@ fn collapse_guarded_early_return_loops(stmts: Vec<CStmt>) -> Vec<CStmt> {
         };
         let mut acc_init_matches = false;
         let mut zero_init_idx: Option<(usize, VarId)> = None;
-        for m in (k + 1)..j {
-            if let CStmt::Assign { dst, value } = &stmts[m] {
+        for (m, st) in stmts.iter().enumerate().take(j).skip(k + 1) {
+            if let CStmt::Assign { dst, value } = st {
                 if dst == ret_var && value == early_ret_val {
                     acc_init_matches = true;
                 }
@@ -1405,9 +1584,9 @@ fn collapse_guarded_early_return_loops(stmts: Vec<CStmt>) -> Vec<CStmt> {
         // Collapse! Drop the early-return guard, keep other inits, emit clean `for` loop!
         let mut result = Vec::new();
         result.extend_from_slice(&stmts[..k]);
-        for m in (k + 1)..j {
+        for (m, st) in stmts.iter().enumerate().take(j).skip(k + 1) {
             if m != init_pos {
-                result.push(stmts[m].clone());
+                result.push(st.clone());
             }
         }
         result.push(CStmt::For {
@@ -1439,59 +1618,72 @@ fn guard_matches_zero_started_loop(guard: &Expr, dw_cond: &Expr, idx_var: VarId)
         return false;
     }
     let bound = dw_r.as_ref();
-    if let Expr::Compare { op: gop, lhs, rhs } = guard {
-        if lhs.as_ref() == bound && matches!(rhs.as_ref(), Expr::IntLit { value: 0, .. }) {
+    if let Expr::Compare { op: gop, lhs, rhs } = guard
+        && lhs.as_ref() == bound && matches!(rhs.as_ref(), Expr::IntLit { value: 0, .. }) {
             return matches!(gop, CmpOp::SGt | CmpOp::UGt | CmpOp::Ne);
         }
-    }
     false
 }
 
 /// Converts chains of `if (x == c1) ... else if (x == c2) ... else if (x == c3) ...` into `switch (x)`.
 fn try_convert_if_chain_to_switch(stmt: CStmt) -> CStmt {
-    let CStmt::If { .. } = &stmt else {
+    // Fast read-only check before taking ownership so non-switchable `if` subtrees are never cloned.
+    let mut target_expr: Option<Expr> = None;
+    let mut case_count = 0usize;
+    let mut probe = Some(&stmt);
+    while let Some(node) = probe.take() {
+        let CStmt::If {
+            cond, else_body, ..
+        } = node
+        else {
+            return stmt;
+        };
+        let Some((e, _)) = extract_equality_cases(cond) else {
+            return stmt;
+        };
+        match &target_expr {
+            None => target_expr = Some(e),
+            Some(prev) if *prev != e => return stmt,
+            _ => {}
+        }
+        case_count += 1;
+        if else_body.len() == 1 && matches!(else_body[0], CStmt::If { .. }) {
+            probe = Some(&else_body[0]);
+        }
+    }
+
+    let Some(expr) = target_expr else {
         return stmt;
     };
-    let mut target_expr: Option<Expr> = None;
-    let mut cases: Vec<(Vec<i64>, Vec<CStmt>)> = Vec::new();
+    if case_count < 3 {
+        return stmt;
+    }
+
+    // Confirmed switchable chain: move bodies directly without cloning.
+    let mut cases: Vec<(Vec<i64>, Vec<CStmt>)> = Vec::with_capacity(case_count);
     let mut default: Option<Vec<CStmt>> = None;
-    let mut cur = Some(stmt.clone());
-
-    while let Some(node) = cur.take() {
-        if let CStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } = node
-        {
-            if let Some((e, vals)) = extract_equality_cases(&cond) {
-                match &target_expr {
-                    None => target_expr = Some(e),
-                    Some(prev) if *prev != e => return stmt,
-                    _ => {}
-                }
-                cases.push((vals, then_body));
-                if else_body.len() == 1 && matches!(else_body[0], CStmt::If { .. }) {
-                    cur = Some(else_body.into_iter().next().unwrap());
-                } else if !else_body.is_empty() {
-                    default = Some(else_body);
-                }
-            } else {
-                return stmt;
-            }
+    let mut cur = Some(stmt);
+    while let Some(CStmt::If {
+        cond,
+        then_body,
+        else_body,
+    }) = cur.take()
+    {
+        if let Some((_, vals)) = extract_equality_cases(&cond) {
+            cases.push((vals, then_body));
+        }
+        if else_body.len() == 1 && matches!(else_body[0], CStmt::If { .. }) {
+            cur = else_body.into_iter().next();
+        } else if !else_body.is_empty() {
+            default = Some(else_body);
         }
     }
 
-    if cases.len() >= 3 {
-        if let Some(expr) = target_expr {
-            return CStmt::Switch {
-                expr,
-                cases,
-                default,
-            };
-        }
+    CStmt::Switch {
+        expr,
+        cases,
+        default,
     }
-    stmt
 }
 
 fn extract_equality_cases(cond: &Expr) -> Option<(Expr, Vec<i64>)> {
@@ -1501,11 +1693,10 @@ fn extract_equality_cases(cond: &Expr) -> Option<(Expr, Vec<i64>)> {
             lhs,
             rhs,
         } => {
-            if let Expr::IntLit { value, .. } = rhs.as_ref() {
-                if !lhs.has_side_effects() {
+            if let Expr::IntLit { value, .. } = rhs.as_ref()
+                && !lhs.has_side_effects() {
                     return Some(((**lhs).clone(), vec![*value]));
                 }
-            }
             None
         }
         Expr::Binary {
@@ -1545,8 +1736,8 @@ fn step_var(st: &CStmt) -> Option<VarId> {
 fn find_recent_init(out: &[CStmt], var: VarId) -> Option<usize> {
     let start = out.len().saturating_sub(3);
     for idx in (start..out.len()).rev() {
-        if let CStmt::Assign { dst, value } = &out[idx] {
-            if *dst == var && !value.has_side_effects() {
+        if let CStmt::Assign { dst, value } = &out[idx]
+            && *dst == var && !value.has_side_effects() {
                 // Ensure statements between `idx+1..out.len()` don't reference or overwrite `var` or read/clobber `value`!
                 let mut init_deps = Vec::new();
                 value.collect_vars(&mut init_deps);
@@ -1565,7 +1756,6 @@ fn find_recent_init(out: &[CStmt], var: VarId) -> Option<usize> {
                     return Some(idx);
                 }
             }
-        }
     }
     None
 }
@@ -1578,11 +1768,10 @@ fn contains_continue(stmts: &[CStmt]) -> bool {
                 then_body,
                 else_body,
                 ..
-            } => {
-                if contains_continue(then_body) || contains_continue(else_body) {
+            }
+                if (contains_continue(then_body) || contains_continue(else_body)) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -1597,14 +1786,12 @@ fn collapse_assign_return(mut stmts: Vec<CStmt>) -> Vec<CStmt> {
             CStmt::Assign { dst, value },
             CStmt::Return(Some(Expr::Var { id, .. })),
         ) = (&stmts[len - 2], &stmts[len - 1])
-        {
-            if dst == id {
+            && dst == id {
                 let ret_expr = value.clone();
                 stmts.pop();
                 stmts.pop();
                 stmts.push(CStmt::Return(Some(ret_expr)));
             }
-        }
     }
     stmts
 }

@@ -152,12 +152,11 @@ fn fold_jump_expr_backward(jump_expr: &Expr, stmts: &[IrStmt]) -> Expr {
         if steps >= 12 {
             break;
         }
-        if let IrStmt::Assign { dst, value, .. } = st {
-            if cur.references_var(*dst) {
+        if let IrStmt::Assign { dst, value, .. } = st
+            && cur.references_var(*dst) {
                 cur = cur.substitute(*dst, value);
                 steps += 1;
             }
-        }
     }
     cur
 }
@@ -188,11 +187,9 @@ fn extract_jump_table_pattern(expr: &Expr) -> Option<JumpTablePattern> {
         rhs,
         ..
     } = expr
-    {
-        if let Some(p) = match_pic_add(lhs, rhs).or_else(|| match_pic_add(rhs, lhs)) {
+        && let Some(p) = match_pic_add(lhs, rhs).or_else(|| match_pic_add(rhs, lhs)) {
             return Some(p);
         }
-    }
 
     // Pattern 3: Absolute 64-bit table `load64(table_va + idx * 8)`
     if let Some((table_va, idx_expr, _)) = match_table_load(expr, 64) {
@@ -428,20 +425,19 @@ fn extract_range_guard(cond: &Expr, jtab_idx: &Expr, guard_blk: &IrBlock) -> Opt
         }
     };
 
-    if let Some((base, min_v)) = split_offset(tested_expr) {
-        if same_var_or_expr(clean_idx, tested_expr) || same_var_or_expr(clean_idx, &base) {
+    if let Some((base, min_v)) = split_offset(tested_expr)
+        && (same_var_or_expr(clean_idx, tested_expr) || same_var_or_expr(clean_idx, &base)) {
             return Some((base, min_v, count));
         }
-    }
 
     // Direct match: `r8 > max_k` where `jtab_idx` is also `r8` (or `r8` was defined as `x - min_v` in `guard_blk`!).
     if same_var_or_expr(tested_expr, clean_idx) {
         if let Some((base, min_v)) = split_offset(clean_idx) {
             return Some((base, min_v, count));
         }
-        if let Expr::Var { id: v, .. } = tested_expr {
-            if let Some(def_rhs) = find_last_def_in_block(guard_blk, *v) {
-                if let Some((base, min_v)) = split_offset(def_rhs) {
+        if let Expr::Var { id: v, .. } = tested_expr
+            && let Some(def_rhs) = find_last_def_in_block(guard_blk, *v)
+                && let Some((base, min_v)) = split_offset(def_rhs) {
                     if matches!(base, Expr::Var { id, .. } if id == *v) {
                         // In-place subtract (`a0 = a0 - 1`): at terminator `a0` already holds `orig - min_v`,
                         // so `orig` is `a0 + min_v` (which simplifies back to `arg0` during dataflow!).
@@ -455,8 +451,6 @@ fn extract_range_guard(cond: &Expr, jtab_idx: &Expr, guard_blk: &IrBlock) -> Opt
                     }
                     return Some((base, min_v, count));
                 }
-            }
-        }
         return Some((tested_expr.clone(), 0, count));
     }
 
@@ -465,11 +459,10 @@ fn extract_range_guard(cond: &Expr, jtab_idx: &Expr, guard_blk: &IrBlock) -> Opt
 
 fn find_last_def_in_block(blk: &IrBlock, var: VarId) -> Option<&Expr> {
     for st in blk.stmts.iter().rev() {
-        if let IrStmt::Assign { dst, value, .. } = st {
-            if *dst == var {
+        if let IrStmt::Assign { dst, value, .. } = st
+            && *dst == var {
                 return Some(value);
             }
-        }
     }
     None
 }

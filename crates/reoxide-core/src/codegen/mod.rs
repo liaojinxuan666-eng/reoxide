@@ -464,13 +464,12 @@ pub fn ast_writes_var(ast: &[CStmt], target: VarId) -> bool {
                     return true;
                 }
             }
-            CStmt::Switch { cases, default, .. } => {
-                if cases.iter().any(|(_, b)| ast_writes_var(b, target))
-                    || default.as_deref().is_some_and(|d| ast_writes_var(d, target))
-                {
+            CStmt::Switch { cases, default, .. }
+                if (cases.iter().any(|(_, b)| ast_writes_var(b, target))
+                    || default.as_deref().is_some_and(|d| ast_writes_var(d, target)))
+                => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -834,8 +833,8 @@ impl<'a> Emitter<'a> {
                     && self.array_member_slots.contains(dst)
                     && self.array_init_consumed.insert(*dst)
                 {
-                    if let Some(arr) = self.array_by_base.get(dst) {
-                        if self.emitted_arrays.insert(*dst) {
+                    if let Some(arr) = self.array_by_base.get(dst)
+                        && self.emitted_arrays.insert(*dst) {
                             self.indent(level);
                             let is_fp = arr.elem_ty.is_float();
                             let inits: Vec<String> = arr
@@ -851,7 +850,6 @@ impl<'a> Emitter<'a> {
                                 inits.join(", ")
                             ));
                         }
-                    }
                     return;
                 }
 
@@ -887,8 +885,8 @@ impl<'a> Emitter<'a> {
             }
             CStmt::Store { addr, bits, value } => {
                 self.indent(level);
-                if let Expr::AddrOf(inner) = addr {
-                    if let Expr::GlobalSym { name, .. } = inner.as_ref() {
+                if let Expr::AddrOf(inner) = addr
+                    && let Expr::GlobalSym { name, .. } = inner.as_ref() {
                         let is_fp = self
                             .func
                             .globals
@@ -944,15 +942,13 @@ impl<'a> Emitter<'a> {
                         self.out.push_str(&format!("{name} = {rhs};\n"));
                         return;
                     }
-                }
                 let rhs = self.format_expr(value, 0);
-                if let Expr::Var { id, .. } = addr {
-                    if self.func.var_types.get(id).map_or(false, |t| t.is_pointer()) {
+                if let Expr::Var { id, .. } = addr
+                    && self.func.var_types.get(id).is_some_and(|t| t.is_pointer()) {
                         let pname = self.var_name(*id);
                         self.out.push_str(&format!("*{pname} = {rhs};\n"));
                         return;
                     }
-                }
                 let ty = CType::Int {
                     bits: *bits,
                     signed: true,
@@ -1202,8 +1198,8 @@ impl<'a> Emitter<'a> {
 
     fn format_cond(&self, cond: &Expr) -> String {
         if let Expr::Compare { op, lhs, rhs } = cond {
-            if is_char_expr(lhs) {
-                if let Expr::IntLit { value, .. } = rhs.as_ref() {
+            if is_char_expr(lhs)
+                && let Expr::IntLit { value, .. } = rhs.as_ref() {
                     if *value == 0 {
                         let l = self.format_expr(lhs, 9);
                         return format!("{l} {} '\\0'", op.c_symbol());
@@ -1215,7 +1211,6 @@ impl<'a> Emitter<'a> {
                         return format!("{l} {} '{}'", op.c_symbol(), *value as u8 as char);
                     }
                 }
-            }
             // Format pointer null check cleanly as `head != NULL` (C) / `head != nullptr` (C++)!
             if matches!(op, crate::ir::CmpOp::Eq | crate::ir::CmpOp::Ne)
                 && self.is_pointer_expr(lhs)
@@ -1235,7 +1230,7 @@ impl<'a> Emitter<'a> {
                 .func
                 .var_types
                 .get(id)
-                .map_or(false, |t| t.is_pointer()),
+                .is_some_and(|t| t.is_pointer()),
             Expr::FieldAccess { field, .. } => field == "next",
             _ => false,
         }
@@ -1253,22 +1248,20 @@ impl<'a> Emitter<'a> {
             Expr::StringLit(s) => format_c_string(s),
             Expr::GlobalSym { name, .. } => name.clone(),
             Expr::AddrOf(inner) => {
-                if let Expr::Var { id, .. } = inner.as_ref() {
-                    if let Some(arr) = self.array_by_base.get(id) {
+                if let Expr::Var { id, .. } = inner.as_ref()
+                    && let Some(arr) = self.array_by_base.get(id) {
                         return arr.name.clone();
                     }
-                }
                 let s = self.format_expr(inner, 14);
                 let out = format!("&{s}");
                 wrap_if(out, 14, parent_prec)
             }
             Expr::Load { addr, bits, signed } => {
-                if let Expr::Var { id, .. } = addr.as_ref() {
-                    if self.func.var_types.get(id).map_or(false, |t| t.is_pointer()) {
+                if let Expr::Var { id, .. } = addr.as_ref()
+                    && self.func.var_types.get(id).is_some_and(|t| t.is_pointer()) {
                         let out = format!("*{}", self.var_name(*id));
                         return wrap_if(out, 14, parent_prec);
                     }
-                }
                 let ty = if expect_float && (*bits == 32 || *bits == 64) {
                     CType::Float { bits: *bits }
                 } else {
@@ -1374,11 +1367,10 @@ impl<'a> Emitter<'a> {
             }
             Expr::Cast { expr, ty, .. } => {
                 // Omit noisy widening casts like `(long)i` or `(int)c` when C implicitly promotes!
-                if !ty.is_pointer() && matches!(expr.as_ref(), Expr::Var { .. } | Expr::ArrayIndex { .. }) {
-                    if ty.bit_width() >= expr.bits() && ty.is_signed() {
+                if !ty.is_pointer() && matches!(expr.as_ref(), Expr::Var { .. } | Expr::ArrayIndex { .. })
+                    && ty.bit_width() >= expr.bits() && ty.is_signed() {
                         return self.format_expr_ctx(expr, parent_prec, ty.is_float());
                     }
-                }
                 let inner = self.format_expr(expr, 14);
                 let out = format!("({}){inner}", ty.to_c_type());
                 wrap_if(out, 14, parent_prec)
@@ -1858,309 +1850,238 @@ fn collect_addr_taken_stack_in_stmts(stmts: &[CStmt], out: &mut BTreeSet<i64>) {
 /// Classifies locals into:
 /// - `for_scoped`: initialized in a `for (int i = ...)` header and never referenced outside.
 /// - `inline_block`: strictly confined to a single statement block where its first mention is `v = expr`.
+///
+/// Runs in a single `O(AST)` pass for all locals simultaneously via block-tree LCA tracking.
 fn classify_local_declarations(
     ast: &[CStmt],
     locals: &[VarId],
     for_scoped: &mut HashSet<VarId>,
     inline_block: &mut HashSet<VarId>,
 ) {
+    if locals.is_empty() {
+        return;
+    }
+
+    struct LocalDeclAnalyzer {
+        parent: Vec<usize>,
+        depth: Vec<usize>,
+        lca_block: HashMap<VarId, usize>,
+        first_clean_assign_block: HashMap<VarId, Option<usize>>,
+        for_init_count: HashMap<VarId, usize>,
+        outside_for_count: HashMap<VarId, usize>,
+        active_for_vars: Vec<VarId>,
+        scratch: Vec<VarId>,
+    }
+
+    impl LocalDeclAnalyzer {
+        fn new(cap: usize) -> Self {
+            Self {
+                parent: vec![0],
+                depth: vec![0],
+                lca_block: HashMap::with_capacity(cap),
+                first_clean_assign_block: HashMap::with_capacity(cap),
+                for_init_count: HashMap::new(),
+                outside_for_count: HashMap::with_capacity(cap),
+                active_for_vars: Vec::new(),
+                scratch: Vec::with_capacity(16),
+            }
+        }
+
+        #[inline]
+        fn new_block(&mut self, parent_blk: usize) -> usize {
+            let id = self.parent.len();
+            self.parent.push(parent_blk);
+            self.depth.push(self.depth[parent_blk] + 1);
+            id
+        }
+
+        #[inline]
+        fn compute_lca(parent: &[usize], depth: &[usize], mut a: usize, mut b: usize) -> usize {
+            while depth[a] > depth[b] {
+                a = parent[a];
+            }
+            while depth[b] > depth[a] {
+                b = parent[b];
+            }
+            while a != b {
+                a = parent[a];
+                b = parent[b];
+            }
+            a
+        }
+
+        #[inline]
+        fn record_var(
+            &mut self,
+            v: VarId,
+            blk: usize,
+            clean_assign: bool,
+            count_for_outside: bool,
+        ) {
+            self.first_clean_assign_block
+                .entry(v)
+                .or_insert(if clean_assign { Some(blk) } else { None });
+            let parent = &self.parent;
+            let depth = &self.depth;
+            self.lca_block
+                .entry(v)
+                .and_modify(|cur| *cur = Self::compute_lca(parent, depth, *cur, blk))
+                .or_insert(blk);
+            if count_for_outside && !self.active_for_vars.contains(&v) {
+                *self.outside_for_count.entry(v).or_insert(0) += 1;
+            }
+        }
+
+        fn record_expr(&mut self, e: &Expr, blk: usize) {
+            self.scratch.clear();
+            e.collect_vars(&mut self.scratch);
+            for i in 0..self.scratch.len() {
+                let v = self.scratch[i];
+                self.record_var(v, blk, false, true);
+            }
+        }
+
+        fn visit_stmts(&mut self, stmts: &[CStmt], blk: usize, allow_inline: bool) {
+            for st in stmts {
+                self.visit_stmt(st, blk, allow_inline);
+            }
+        }
+
+        fn visit_stmt(&mut self, st: &CStmt, blk: usize, allow_inline: bool) {
+            match st {
+                CStmt::Assign { dst, value } => {
+                    let clean = allow_inline && !value.references_var(*dst);
+                    self.record_var(*dst, blk, clean, true);
+                    self.record_expr(value, blk);
+                }
+                CStmt::CompoundAssign { dst, value, .. } => {
+                    self.record_var(*dst, blk, false, true);
+                    self.record_expr(value, blk);
+                }
+                CStmt::IncDec { dst, .. } => {
+                    self.record_var(*dst, blk, false, true);
+                }
+                CStmt::Store { addr, value, .. } => {
+                    self.record_expr(addr, blk);
+                    self.record_expr(value, blk);
+                }
+                CStmt::ArrayStore { base, index, value } => {
+                    self.record_expr(base, blk);
+                    self.record_expr(index, blk);
+                    self.record_expr(value, blk);
+                }
+                CStmt::FieldStore { base, value, .. } => {
+                    self.record_expr(base, blk);
+                    self.record_expr(value, blk);
+                }
+                CStmt::ExprStmt(e) | CStmt::Return(Some(e)) => {
+                    self.record_expr(e, blk);
+                }
+                CStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.record_expr(cond, blk);
+                    let then_blk = if allow_inline {
+                        self.new_block(blk)
+                    } else {
+                        blk
+                    };
+                    self.visit_stmts(then_body, then_blk, allow_inline);
+                    let else_blk = if allow_inline {
+                        self.new_block(blk)
+                    } else {
+                        blk
+                    };
+                    self.visit_stmts(else_body, else_blk, allow_inline);
+                }
+                CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
+                    self.record_expr(cond, blk);
+                    let body_blk = if allow_inline {
+                        self.new_block(blk)
+                    } else {
+                        blk
+                    };
+                    self.visit_stmts(body, body_blk, allow_inline);
+                }
+                CStmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    let matched_init_var = match init.as_deref() {
+                        Some(CStmt::Assign { dst, value }) if !value.references_var(*dst) => {
+                            Some((*dst, value))
+                        }
+                        _ => None,
+                    };
+                    if let Some((iv, val)) = matched_init_var {
+                        *self.for_init_count.entry(iv).or_insert(0) += 1;
+                        // Mention in `for` header belongs to enclosing `blk` for inline-block analysis,
+                        // and does not count as an outside-for use for `iv` itself.
+                        self.record_var(iv, blk, false, false);
+                        self.record_expr(val, blk);
+                        self.active_for_vars.push(iv);
+                        self.record_expr(cond, blk);
+                        if let Some(s_st) = step {
+                            self.visit_stmt(s_st, blk, false);
+                        }
+                        let body_blk = if allow_inline {
+                            self.new_block(blk)
+                        } else {
+                            blk
+                        };
+                        self.visit_stmts(body, body_blk, allow_inline);
+                        self.active_for_vars.pop();
+                    } else {
+                        if let Some(i_st) = init {
+                            self.visit_stmt(i_st, blk, false);
+                        }
+                        self.record_expr(cond, blk);
+                        if let Some(s_st) = step {
+                            self.visit_stmt(s_st, blk, false);
+                        }
+                        let body_blk = if allow_inline {
+                            self.new_block(blk)
+                        } else {
+                            blk
+                        };
+                        self.visit_stmts(body, body_blk, allow_inline);
+                    }
+                }
+                CStmt::Switch {
+                    expr,
+                    cases,
+                    default,
+                } => {
+                    self.record_expr(expr, blk);
+                    // Switch cases share a single C scope; never mark variables inline-declarable inside them.
+                    for (_, b) in cases {
+                        self.visit_stmts(b, blk, false);
+                    }
+                    if let Some(d) = default {
+                        self.visit_stmts(d, blk, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut analyzer = LocalDeclAnalyzer::new(locals.len());
+    analyzer.visit_stmts(ast, 0, true);
+
     for &v in locals {
-        if is_only_used_in_single_for(ast, v) {
+        let for_inits = analyzer.for_init_count.get(&v).copied().unwrap_or(0);
+        let outside = analyzer.outside_for_count.get(&v).copied().unwrap_or(0);
+        if for_inits == 1 && outside == 0 {
             for_scoped.insert(v);
-        } else if is_inline_declarable_in_block(ast, v) {
+        } else if let Some(&lca) = analyzer.lca_block.get(&v)
+            && analyzer.first_clean_assign_block.get(&v).copied().flatten() == Some(lca)
+        {
             inline_block.insert(v);
         }
-    }
-}
-
-/// Returns true iff `target` is confined to a single block slice `B` (either `stmts` itself or one
-/// nested block inside it) where its very first mention in `B` is a direct `Assign { dst: target, value }`
-/// whose RHS does not read `target`.
-fn is_inline_declarable_in_block(stmts: &[CStmt], target: VarId) -> bool {
-    // Check if `target`'s first mention at THIS block level is a direct `Assign { dst: target, value }`.
-    let mut mentioned_directly = false;
-    for st in stmts {
-        let mut m = HashSet::new();
-        collect_all_mentioned_vars_stmt(st, &mut m);
-        if !m.contains(&target) {
-            continue;
-        }
-        if let CStmt::Assign { dst, value } = st {
-            if *dst == target && !value.references_var(target) {
-                return true;
-            }
-        }
-        // First mention is NOT a direct assignment at this level; check if ALL mentions are confined
-        // strictly inside a SINGLE child block!
-        mentioned_directly = true;
-        break;
-    }
-    if !mentioned_directly {
-        return false;
-    }
-
-    // Count how many statements in `stmts` mention `target`; if > 1, it cannot be scoped inside one child!
-    let mut matching_stmts = stmts.iter().filter(|st| {
-        let mut m = HashSet::new();
-        collect_all_mentioned_vars_stmt(st, &mut m);
-        m.contains(&target)
-    });
-    let Some(sole_stmt) = matching_stmts.next() else {
-        return false;
-    };
-    if matching_stmts.next().is_some() {
-        return false;
-    }
-
-    // Descend into the sole statement if `target` is NOT used in its header condition/init/step!
-    match sole_stmt {
-        CStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            if cond.references_var(target) {
-                return false;
-            }
-            let in_then = block_mentions_var(then_body, target);
-            let in_else = block_mentions_var(else_body, target);
-            if in_then && !in_else {
-                is_inline_declarable_in_block(then_body, target)
-            } else if in_else && !in_then {
-                is_inline_declarable_in_block(else_body, target)
-            } else {
-                false
-            }
-        }
-        CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
-            if cond.references_var(target) {
-                return false;
-            }
-            is_inline_declarable_in_block(body, target)
-        }
-        CStmt::For {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            let mut hdr = HashSet::new();
-            if let Some(i_st) = init {
-                collect_all_mentioned_vars_stmt(i_st, &mut hdr);
-            }
-            let mut cv = Vec::new();
-            cond.collect_vars(&mut cv);
-            hdr.extend(cv);
-            if let Some(s_st) = step {
-                collect_all_mentioned_vars_stmt(s_st, &mut hdr);
-            }
-            if hdr.contains(&target) {
-                return false;
-            }
-            is_inline_declarable_in_block(body, target)
-        }
-        _ => false,
-    }
-}
-
-fn block_mentions_var(stmts: &[CStmt], target: VarId) -> bool {
-    let mut m = HashSet::new();
-    for st in stmts {
-        collect_all_mentioned_vars_stmt(st, &mut m);
-    }
-    m.contains(&target)
-}
-
-fn is_only_used_in_single_for(stmts: &[CStmt], target: VarId) -> bool {
-    let mut for_init_count = 0usize;
-    let mut outside_for_count = 0usize;
-    scan_for_scope(stmts, target, false, &mut for_init_count, &mut outside_for_count);
-    for_init_count == 1 && outside_for_count == 0
-}
-
-fn scan_for_scope(
-    stmts: &[CStmt],
-    target: VarId,
-    inside_matching_for: bool,
-    for_init_count: &mut usize,
-    outside_for_count: &mut usize,
-) {
-    for st in stmts {
-        match st {
-            CStmt::For {
-                init,
-                cond,
-                step,
-                body,
-            } => {
-                let matches_this = matches!(
-                    init.as_deref(),
-                    Some(CStmt::Assign { dst, value }) if *dst == target && !value.references_var(target)
-                );
-                if matches_this {
-                    *for_init_count += 1;
-                    // Inside this for-loop, references to `target` are in-scope!
-                    scan_for_scope(body, target, true, for_init_count, outside_for_count);
-                } else {
-                    if !inside_matching_for {
-                        let mut m = HashSet::new();
-                        if let Some(i_st) = init {
-                            collect_all_mentioned_vars_stmt(i_st, &mut m);
-                        }
-                        let mut cv = Vec::new();
-                        cond.collect_vars(&mut cv);
-                        m.extend(cv);
-                        if let Some(s_st) = step {
-                            collect_all_mentioned_vars_stmt(s_st, &mut m);
-                        }
-                        if m.contains(&target) {
-                            *outside_for_count += 1;
-                        }
-                    }
-                    scan_for_scope(body, target, inside_matching_for, for_init_count, outside_for_count);
-                }
-            }
-            CStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                if !inside_matching_for && cond.references_var(target) {
-                    *outside_for_count += 1;
-                }
-                scan_for_scope(then_body, target, inside_matching_for, for_init_count, outside_for_count);
-                scan_for_scope(else_body, target, inside_matching_for, for_init_count, outside_for_count);
-            }
-            CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
-                if !inside_matching_for && cond.references_var(target) {
-                    *outside_for_count += 1;
-                }
-                scan_for_scope(body, target, inside_matching_for, for_init_count, outside_for_count);
-            }
-            CStmt::Switch {
-                expr,
-                cases,
-                default,
-            } => {
-                if !inside_matching_for && expr.references_var(target) {
-                    *outside_for_count += 1;
-                }
-                for (_, b) in cases {
-                    scan_for_scope(b, target, inside_matching_for, for_init_count, outside_for_count);
-                }
-                if let Some(d) = default {
-                    scan_for_scope(d, target, inside_matching_for, for_init_count, outside_for_count);
-                }
-            }
-            other => {
-                if !inside_matching_for {
-                    let mut m = HashSet::new();
-                    collect_all_mentioned_vars_stmt(other, &mut m);
-                    if m.contains(&target) {
-                        *outside_for_count += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn collect_all_mentioned_vars_stmt(st: &CStmt, out: &mut HashSet<VarId>) {
-    match st {
-        CStmt::Assign { dst, value } | CStmt::CompoundAssign { dst, value, .. } => {
-            out.insert(*dst);
-            let mut v = Vec::new();
-            value.collect_vars(&mut v);
-            out.extend(v);
-        }
-        CStmt::IncDec { dst, .. } => {
-            out.insert(*dst);
-        }
-        CStmt::Store { addr, value, .. } => {
-            let mut v = Vec::new();
-            addr.collect_vars(&mut v);
-            value.collect_vars(&mut v);
-            out.extend(v);
-        }
-        CStmt::ArrayStore { base, index, value } => {
-            let mut v = Vec::new();
-            base.collect_vars(&mut v);
-            index.collect_vars(&mut v);
-            value.collect_vars(&mut v);
-            out.extend(v);
-        }
-        CStmt::FieldStore { base, value, .. } => {
-            let mut v = Vec::new();
-            base.collect_vars(&mut v);
-            value.collect_vars(&mut v);
-            out.extend(v);
-        }
-        CStmt::ExprStmt(e) | CStmt::Return(Some(e)) => {
-            let mut v = Vec::new();
-            e.collect_vars(&mut v);
-            out.extend(v);
-        }
-        CStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let mut v = Vec::new();
-            cond.collect_vars(&mut v);
-            out.extend(v);
-            for s in then_body {
-                collect_all_mentioned_vars_stmt(s, out);
-            }
-            for s in else_body {
-                collect_all_mentioned_vars_stmt(s, out);
-            }
-        }
-        CStmt::While { cond, body } | CStmt::DoWhile { body, cond } => {
-            let mut v = Vec::new();
-            cond.collect_vars(&mut v);
-            out.extend(v);
-            for s in body {
-                collect_all_mentioned_vars_stmt(s, out);
-            }
-        }
-        CStmt::For {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            if let Some(i_st) = init {
-                collect_all_mentioned_vars_stmt(i_st, out);
-            }
-            let mut v = Vec::new();
-            cond.collect_vars(&mut v);
-            out.extend(v);
-            if let Some(s_st) = step {
-                collect_all_mentioned_vars_stmt(s_st, out);
-            }
-            for s in body {
-                collect_all_mentioned_vars_stmt(s, out);
-            }
-        }
-        CStmt::Switch {
-            expr,
-            cases,
-            default,
-        } => {
-            let mut v = Vec::new();
-            expr.collect_vars(&mut v);
-            out.extend(v);
-            for (_, b) in cases {
-                for s in b {
-                    collect_all_mentioned_vars_stmt(s, out);
-                }
-            }
-            if let Some(d) = default {
-                for s in d {
-                    collect_all_mentioned_vars_stmt(s, out);
-                }
-            }
-        }
-        _ => {}
     }
 }

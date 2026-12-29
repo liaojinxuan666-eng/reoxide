@@ -61,12 +61,15 @@ pub fn parse_macho(bytes: &[u8]) -> Result<BinaryImage> {
     let mut cmd_off = 32usize;
 
     for _ in 0..ncmds {
-        if cmd_off + 8 > bytes.len() {
+        if cmd_off.checked_add(8).is_none_or(|e| e > bytes.len()) {
             break;
         }
         let cmd = read_u32_le(bytes, cmd_off)?;
         let cmdsize = read_u32_le(bytes, cmd_off + 4)? as usize;
-        if cmdsize < 8 || cmd_off + cmdsize > bytes.len() {
+        let Some(cmd_end) = cmd_off.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || cmd_end > bytes.len() {
             break;
         }
         match cmd {
@@ -76,7 +79,7 @@ pub fn parse_macho(bytes: &[u8]) -> Result<BinaryImage> {
                     let nsects = read_u32_le(bytes, cmd_off + 64)? as usize;
                     let mut sect_off = cmd_off + 72;
                     for _ in 0..nsects {
-                        if sect_off + 80 > cmd_off + cmdsize {
+                        if sect_off.checked_add(80).is_none_or(|e| e > cmd_end) {
                             break;
                         }
                         let sectname = read_fixed_cstr(&bytes[sect_off..sect_off + 16]);
@@ -149,30 +152,33 @@ pub fn parse_macho(bytes: &[u8]) -> Result<BinaryImage> {
                     symtab_cmd = Some((symoff, nsyms, stroff, strsize));
                 }
             }
-            LC_MAIN => {
-                if cmdsize >= 16 {
+            LC_MAIN
+                if cmdsize >= 16 => {
                     entry_offset = read_u64_le(bytes, cmd_off + 8)?;
                 }
-            }
             _ => {}
         }
-        cmd_off += cmdsize;
+        cmd_off = cmd_end;
     }
 
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut raw_sym_list: Vec<(String, u64)> = Vec::new();
 
     if let Some((symoff, nsyms, stroff, strsize)) = symtab_cmd {
-        let strtab = if stroff + strsize <= bytes.len() {
-            &bytes[stroff..stroff + strsize]
+        let strtab = if let Some(str_end) = stroff.checked_add(strsize)
+            && str_end <= bytes.len()
+        {
+            &bytes[stroff..str_end]
         } else if stroff < bytes.len() {
             &bytes[stroff..]
         } else {
             &[]
         };
         for i in 0..nsyms {
-            let base = symoff + i * 16;
-            if base + 16 > bytes.len() {
+            let Some(base) = i.checked_mul(16).and_then(|o| symoff.checked_add(o)) else {
+                break;
+            };
+            if base.checked_add(16).is_none_or(|e| e > bytes.len()) {
                 break;
             }
             let n_strx = read_u32_le(bytes, base)? as usize;
@@ -322,8 +328,10 @@ fn parse_fat_macho(bytes: &[u8]) -> Result<BinaryImage> {
     let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let mut chosen: Option<(usize, usize)> = None;
     for i in 0..nfat {
-        let base = 8 + i * 20;
-        if base + 20 > bytes.len() {
+        let Some(base) = i.checked_mul(20).and_then(|o| 8usize.checked_add(o)) else {
+            break;
+        };
+        if base.checked_add(20).is_none_or(|e| e > bytes.len()) {
             break;
         }
         let cputype = u32::from_be_bytes([
@@ -344,7 +352,11 @@ fn parse_fat_macho(bytes: &[u8]) -> Result<BinaryImage> {
             bytes[base + 14],
             bytes[base + 15],
         ]) as usize;
-        if matches!(cputype, CPU_TYPE_ARM64 | CPU_TYPE_X86_64) && offset + size <= bytes.len() {
+        // Require `offset > 0` so a malformed fat slice pointing to offset 0 cannot infinitely recurse.
+        if matches!(cputype, CPU_TYPE_ARM64 | CPU_TYPE_X86_64)
+            && offset > 0
+            && offset.checked_add(size).is_some_and(|end| end <= bytes.len())
+        {
             chosen = Some((offset, size));
             if cputype == CPU_TYPE_ARM64 {
                 break;

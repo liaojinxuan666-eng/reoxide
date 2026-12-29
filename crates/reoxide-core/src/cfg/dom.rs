@@ -15,6 +15,7 @@ pub struct NaturalLoop {
 #[derive(Debug, Clone)]
 pub struct DomInfo {
     pub rpo: Vec<u64>,
+    pub rpo_pos: HashMap<u64, usize>,
     pub preds: BTreeMap<u64, Vec<u64>>,
     pub idom: HashMap<u64, u64>,
     pub ipdom: HashMap<u64, u64>,
@@ -25,16 +26,26 @@ impl DomInfo {
     pub fn compute(func: &IrFunction) -> Self {
         let preds = build_predecessors(func);
         let rpo = compute_rpo(func);
-        let idom = compute_idom(func.entry, &rpo, &preds);
+        let mut rpo_pos = HashMap::with_capacity(rpo.len());
+        for (i, &n) in rpo.iter().enumerate() {
+            rpo_pos.insert(n, i);
+        }
+        let idom = compute_idom(func.entry, &rpo, &rpo_pos, &preds);
         let ipdom = compute_ipdom(func, &rpo);
         let loops = find_natural_loops(func, &preds, &idom);
         Self {
             rpo,
+            rpo_pos,
             preds,
             idom,
             ipdom,
             loops,
         }
+    }
+
+    /// Returns the reverse-postorder index of `node` (0 is function entry), if reachable.
+    pub fn rpo_index(&self, node: u64) -> Option<usize> {
+        self.rpo_pos.get(&node).copied()
     }
 
     /// Returns true if `a` dominates `b`.
@@ -70,64 +81,79 @@ impl DomInfo {
 }
 
 fn compute_rpo(func: &IrFunction) -> Vec<u64> {
-    let mut visited = BTreeSet::new();
-    let mut postorder = Vec::new();
-    fn dfs(
-        u: u64,
-        func: &IrFunction,
-        visited: &mut BTreeSet<u64>,
-        postorder: &mut Vec<u64>,
-    ) {
-        if !visited.insert(u) {
-            return;
+    let mut visited: std::collections::HashSet<u64> =
+        std::collections::HashSet::with_capacity(func.blocks.len());
+    let mut postorder = Vec::with_capacity(func.blocks.len());
+    // Iterative DFS to avoid call-stack overflow on very large functions.
+    let mut stack: Vec<(u64, bool)> = Vec::with_capacity(func.blocks.len());
+    if func.blocks.contains_key(&func.entry) {
+        stack.push((func.entry, false));
+    }
+    while let Some((u, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(u);
+            continue;
         }
+        if !visited.insert(u) {
+            continue;
+        }
+        stack.push((u, true));
         if let Some(blk) = func.blocks.get(&u) {
-            for s in blk.term.successors() {
-                if func.blocks.contains_key(&s) {
-                    dfs(s, func, visited, postorder);
+            let succs = blk.term.successors();
+            for s in succs.into_iter().rev() {
+                if func.blocks.contains_key(&s) && !visited.contains(&s) {
+                    stack.push((s, false));
                 }
             }
         }
-        postorder.push(u);
     }
-    dfs(func.entry, func, &mut visited, &mut postorder);
     postorder.reverse();
     postorder
 }
 
-/// Cooper-Harvey-Kennedy iterative immediate dominator algorithm.
+/// Cooper-Harvey-Kennedy iterative immediate dominator algorithm using dense RPO indices.
 fn compute_idom(
     entry: u64,
     rpo: &[u64],
+    rpo_idx: &HashMap<u64, usize>,
     preds: &BTreeMap<u64, Vec<u64>>,
 ) -> HashMap<u64, u64> {
-    let mut rpo_idx: HashMap<u64, usize> = HashMap::new();
-    for (i, &n) in rpo.iter().enumerate() {
-        rpo_idx.insert(n, i);
+    let n = rpo.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    const UNDEF: usize = usize::MAX;
+    let entry_idx = rpo_idx.get(&entry).copied().unwrap_or(0);
+
+    // Pre-resolve predecessors to dense RPO indices so the inner fixed-point loop does zero hashing.
+    let mut dense_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, &b) in rpo.iter().enumerate() {
+        if let Some(ps) = preds.get(&b) {
+            dense_preds[i] = ps.iter().filter_map(|p| rpo_idx.get(p).copied()).collect();
+        }
     }
 
-    let mut idom: HashMap<u64, u64> = HashMap::new();
-    idom.insert(entry, entry);
+    let mut idom: Vec<usize> = vec![UNDEF; n];
+    idom[entry_idx] = entry_idx;
 
-    let intersect = |mut b1: u64, mut b2: u64, idom: &HashMap<u64, u64>| -> u64 {
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize]| -> usize {
         let mut guard = 0;
-        while b1 != b2 && guard < rpo.len() * 2 + 4 {
+        let limit = n * 2 + 4;
+        while b1 != b2 && guard < limit {
             guard += 1;
-            while rpo_idx.get(&b1).copied().unwrap_or(usize::MAX)
-                > rpo_idx.get(&b2).copied().unwrap_or(usize::MAX)
-            {
-                b1 = match idom.get(&b1) {
-                    Some(&p) if p != b1 => p,
-                    _ => return entry,
-                };
+            while b1 > b2 {
+                let p = idom[b1];
+                if p == UNDEF || p == b1 {
+                    return entry_idx;
+                }
+                b1 = p;
             }
-            while rpo_idx.get(&b2).copied().unwrap_or(usize::MAX)
-                > rpo_idx.get(&b1).copied().unwrap_or(usize::MAX)
-            {
-                b2 = match idom.get(&b2) {
-                    Some(&p) if p != b2 => p,
-                    _ => return entry,
-                };
+            while b2 > b1 {
+                let p = idom[b2];
+                if p == UNDEF || p == b2 {
+                    return entry_idx;
+                }
+                b2 = p;
             }
         }
         b1
@@ -136,34 +162,39 @@ fn compute_idom(
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in rpo {
-            if b == entry {
+        for b in 0..n {
+            if b == entry_idx {
                 continue;
             }
-            let Some(ps) = preds.get(&b) else { continue };
-            let mut new_idom: Option<u64> = None;
-            for &p in ps {
-                if idom.contains_key(&p) {
-                    new_idom = Some(match new_idom {
-                        None => p,
-                        Some(cur) => intersect(p, cur, &idom),
-                    });
+            let mut new_idom = UNDEF;
+            for &p in &dense_preds[b] {
+                if idom[p] != UNDEF {
+                    new_idom = if new_idom == UNDEF {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom)
+                    };
                 }
             }
-            if let Some(ni) = new_idom {
-                if idom.get(&b).copied() != Some(ni) {
-                    idom.insert(b, ni);
-                    changed = true;
-                }
+            if new_idom != UNDEF && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
             }
         }
     }
-    idom
+
+    let mut out = HashMap::with_capacity(n);
+    for (i, &p) in idom.iter().enumerate() {
+        if p != UNDEF {
+            out.insert(rpo[i], rpo[p]);
+        }
+    }
+    out
 }
 
 /// Computes immediate post-dominators using a reversed CFG rooted at `VIRTUAL_EXIT`.
 fn compute_ipdom(func: &IrFunction, rpo: &[u64]) -> HashMap<u64, u64> {
-    let mut rev_succs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut rev_succs: HashMap<u64, Vec<u64>> = HashMap::with_capacity(rpo.len() + 1);
     let mut rev_preds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
 
     for &n in rpo {
@@ -196,27 +227,37 @@ fn compute_ipdom(func: &IrFunction, rpo: &[u64]) -> HashMap<u64, u64> {
         }
     }
 
-    // Reverse RPO from VIRTUAL_EXIT
-    let mut visited = BTreeSet::new();
-    let mut post = Vec::new();
+    // Iterative reverse RPO from VIRTUAL_EXIT.
+    let mut visited: std::collections::HashSet<u64> =
+        std::collections::HashSet::with_capacity(rpo.len() + 1);
+    let mut post = Vec::with_capacity(rpo.len() + 1);
     fn dfs_rev(
-        u: u64,
-        rev_succs: &BTreeMap<u64, Vec<u64>>,
-        visited: &mut BTreeSet<u64>,
+        start: u64,
+        rev_succs: &HashMap<u64, Vec<u64>>,
+        visited: &mut std::collections::HashSet<u64>,
         post: &mut Vec<u64>,
     ) {
-        if !visited.insert(u) {
-            return;
-        }
-        if let Some(ns) = rev_succs.get(&u) {
-            for &n in ns {
-                dfs_rev(n, rev_succs, visited, post);
+        let mut stack: Vec<(u64, bool)> = vec![(start, false)];
+        while let Some((u, expanded)) = stack.pop() {
+            if expanded {
+                post.push(u);
+                continue;
+            }
+            if !visited.insert(u) {
+                continue;
+            }
+            stack.push((u, true));
+            if let Some(ns) = rev_succs.get(&u) {
+                for &n in ns.iter().rev() {
+                    if !visited.contains(&n) {
+                        stack.push((n, false));
+                    }
+                }
             }
         }
-        post.push(u);
     }
     dfs_rev(VIRTUAL_EXIT, &rev_succs, &mut visited, &mut post);
-    // Attach any infinite-loop nodes that couldn't reach VIRTUAL_EXIT
+    // Attach any infinite-loop nodes that couldn't reach VIRTUAL_EXIT.
     for &n in rpo.iter().rev() {
         if !visited.contains(&n) {
             rev_succs.entry(VIRTUAL_EXIT).or_default().push(n);
@@ -226,7 +267,11 @@ fn compute_ipdom(func: &IrFunction, rpo: &[u64]) -> HashMap<u64, u64> {
     }
     post.reverse();
 
-    compute_idom(VIRTUAL_EXIT, &post, &rev_preds)
+    let mut rev_rpo_idx = HashMap::with_capacity(post.len());
+    for (i, &n) in post.iter().enumerate() {
+        rev_rpo_idx.insert(n, i);
+    }
+    compute_idom(VIRTUAL_EXIT, &post, &rev_rpo_idx, &rev_preds)
 }
 
 fn find_natural_loops(
@@ -273,15 +318,14 @@ fn find_natural_loops(
                 }
                 let mut stack = vec![u];
                 while let Some(node) = stack.pop() {
-                    if entry.body.insert(node) {
-                        if let Some(ps) = preds.get(&node) {
+                    if entry.body.insert(node)
+                        && let Some(ps) = preds.get(&node) {
                             for &p in ps {
                                 if !entry.body.contains(&p) {
                                     stack.push(p);
                                 }
                             }
                         }
-                    }
                 }
             }
         }

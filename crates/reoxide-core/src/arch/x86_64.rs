@@ -1643,8 +1643,8 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
 
         // LEA r, [mem] (8D)
         0x8D => {
-            if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, bits, addr, 0, image) {
-                if let RmOperand::Mem {
+            if let Some((reg, rm)) = decode_modrm(&mut cur, pfx, bits, addr, 0, image)
+                && let RmOperand::Mem {
                     addr_expr, text, ..
                 } = rm
                 {
@@ -1666,7 +1666,6 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
                         false,
                     );
                 }
-            }
         }
 
         // NOP (0x90 without REX.B) / XCHG
@@ -1864,8 +1863,8 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
             } else {
                 4
             };
-            if let Some((reg_ext, rm)) = decode_modrm(&mut cur, pfx, ob, addr, imm_sz, image) {
-                if (reg_ext & 7) == 0 {
+            if let Some((reg_ext, rm)) = decode_modrm(&mut cur, pfx, ob, addr, imm_sz, image)
+                && (reg_ext & 7) == 0 {
                     let imm = match imm_sz {
                         1 => cur.next_i8().map(|v| v as i64),
                         2 => cur.next_u16().map(|v| v as i16 as i64),
@@ -1883,7 +1882,6 @@ fn decode_one(image: &BinaryImage, addr: u64, bytes: &[u8]) -> DecodedInsn {
                         );
                     }
                 }
-            }
         }
 
         // LEAVE (C9): rsp = rbp; rbp = *(rsp); rsp += 8
@@ -2342,14 +2340,13 @@ fn read_xmm_operand(rm: &RmOperand, fbits: u8, image: &BinaryImage) -> Expr {
                             return Expr::float(val, 64);
                         }
                     }
-                } else if fbits == 32 {
-                    if let Some(b) = image.read_bytes(*va, 4) {
+                } else if fbits == 32
+                    && let Some(b) = image.read_bytes(*va, 4) {
                         let val = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
                         if val.is_finite() {
                             return Expr::float(val, 32);
                         }
                     }
-                }
             }
             Expr::Load {
                 addr: Box::new(addr_expr.clone()),

@@ -26,11 +26,9 @@ pub fn recover_globals(func: &mut IrFunction, image: &BinaryImage) {
             cond: Expr::Compare { op, lhs, rhs },
             ..
         } = &blk.term
-        {
-            if let (Expr::Var { id, .. }, Expr::IntLit { value: b, .. }) =
+            && let (Expr::Var { id, .. }, Expr::IntLit { value: b, .. }) =
                 (lhs.as_ref(), rhs.as_ref())
-            {
-                if *b >= 0 && *b <= 256 {
+                && *b >= 0 && *b <= 256 {
                     let count = match op {
                         crate::ir::CmpOp::ULe | crate::ir::CmpOp::SLe => Some((*b as usize) + 1),
                         crate::ir::CmpOp::ULt | crate::ir::CmpOp::SLt => Some(*b as usize),
@@ -42,8 +40,6 @@ pub fn recover_globals(func: &mut IrFunction, image: &BinaryImage) {
                         idx_bounds.entry(*id).or_insert(c);
                     }
                 }
-            }
-        }
     }
 
     // Pass 1: Discover global scalar and array accesses across all blocks.
@@ -217,8 +213,8 @@ pub fn recover_globals(func: &mut IrFunction, image: &BinaryImage) {
                 }
                 IrStmt::Store { addr, bits, value } => {
                     *value = rewrite_expr_globals(value, &resolved_map);
-                    if let Some((va, _)) = extract_addr_only(addr) {
-                        if let Some((name, is_array, _, _)) = resolved_map.get(&va) {
+                    if let Some((va, _)) = extract_addr_only(addr)
+                        && let Some((name, is_array, _, _)) = resolved_map.get(&va) {
                             if !*is_array {
                                 *addr = Expr::AddrOf(Box::new(Expr::GlobalSym {
                                     name: name.clone(),
@@ -237,7 +233,6 @@ pub fn recover_globals(func: &mut IrFunction, image: &BinaryImage) {
                             }
                             continue;
                         }
-                    }
                     *addr = rewrite_expr_globals(addr, &resolved_map);
                 }
                 IrStmt::ArrayStore {
@@ -282,6 +277,7 @@ pub fn recover_globals(func: &mut IrFunction, image: &BinaryImage) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_access(
     map: &mut BTreeMap<u64, GlobalAccessInfo>,
     va: u64,
@@ -420,8 +416,8 @@ fn rewrite_expr_globals(
 ) -> Expr {
     match expr {
         Expr::Load { addr, bits, signed } => {
-            if let Some((va, _)) = extract_addr_only(addr) {
-                if let Some((name, is_array, _, _)) = map.get(&va) {
+            if let Some((va, _)) = extract_addr_only(addr)
+                && let Some((name, is_array, _, _)) = map.get(&va) {
                     if *is_array {
                         return Expr::ArrayIndex {
                             base: Box::new(Expr::GlobalSym {
@@ -439,7 +435,6 @@ fn rewrite_expr_globals(
                         };
                     }
                 }
-            }
             Expr::Load {
                 addr: Box::new(rewrite_expr_globals(addr, map)),
                 bits: *bits,
@@ -603,12 +598,11 @@ fn infer_array_len(
     let max_in_sec = ((sec_end.saturating_sub(va)) as usize) / elem_bytes;
 
     // 1. Trust explicit symbol size when available (e.g. ELF `g_lut` or `CSWTCH.5`).
-    if let Some(sym) = image.symbol_at(va) {
-        if sym.size >= elem_bytes as u64 {
+    if let Some(sym) = image.symbol_at(va)
+        && sym.size >= elem_bytes as u64 {
             let n = (sym.size as usize) / elem_bytes;
             return n.clamp(1, 256);
         }
-    }
 
     // 2. Otherwise bound by the next symbol (including local labels like Mach-O `l_switch_table_*`)
     //    or the next recovered global address in the same section.
@@ -628,18 +622,17 @@ fn infer_array_len(
     let sym_gap_elems = ((limit_va.saturating_sub(va)) as usize) / elem_bytes;
 
     // 3. Prefer a tight guard bound hint (e.g. `if (x <= 6)` -> 7 elements) if valid.
-    if let Some(h) = bound_hint {
-        if h >= 1 && h <= max_in_sec.max(1) && (sym_gap_elems == 0 || h <= sym_gap_elems) {
+    if let Some(h) = bound_hint
+        && h >= 1 && h <= max_in_sec.max(1) && (sym_gap_elems == 0 || h <= sym_gap_elems) {
             return h.min(256);
         }
-    }
 
     let mut len = sym_gap_elems.min(max_in_sec).clamp(1, 64);
 
     // 4. For float/double tables without explicit size, stop before subnormal/non-finite bytes
     //    (which indicate trailing integer tables or padding in the same section).
-    if is_float && !sec.is_nobits && (elem_bytes == 4 || elem_bytes == 8) {
-        if let Some(raw) = image.read_bytes(va, len * elem_bytes) {
+    if is_float && !sec.is_nobits && (elem_bytes == 4 || elem_bytes == 8)
+        && let Some(raw) = image.read_bytes(va, len * elem_bytes) {
             let mut valid = 0usize;
             for i in 0..len {
                 let c = &raw[i * elem_bytes..(i + 1) * elem_bytes];
@@ -661,7 +654,6 @@ fn infer_array_len(
                 len = valid;
             }
         }
-    }
 
     len
 }
@@ -769,7 +761,7 @@ fn expr_is_float(e: &Expr, func: &IrFunction) -> bool {
         Expr::FloatLit { .. } => true,
         Expr::Binary { op, .. } => op.is_float(),
         Expr::Cast { ty, .. } => ty.is_float(),
-        Expr::Var { id, .. } => func.var_types.get(id).map_or(false, |t| t.is_float()),
+        Expr::Var { id, .. } => func.var_types.get(id).is_some_and(|t| t.is_float()),
         Expr::FieldAccess { is_float, .. } => *is_float,
         _ => false,
     }
@@ -806,7 +798,7 @@ pub fn sanitize_c_ident(raw: Option<&str>, addr: u64, is_table: bool) -> String 
             clean.push('_');
         }
     }
-    if clean.is_empty() || clean.chars().next().unwrap().is_ascii_digit() {
+    if clean.chars().next().is_none_or(|c| c.is_ascii_digit()) {
         clean.insert_str(0, "g_");
     }
     clean
