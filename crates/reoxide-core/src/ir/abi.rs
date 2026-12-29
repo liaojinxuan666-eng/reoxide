@@ -445,6 +445,17 @@ fn lookup_extended_signature(name: &str) -> Option<FuncSignature> {
         "pow" | "atan2" | "fmod" | "hypot" | "fmin" | "fmax" => {
             sig("pow", vec![CType::f64(), CType::f64()], CType::f64(), false)
         }
+        // C++ runtime allocators (`operator new` / `operator delete`)
+        "_Znwm" | "_Znwj" | "_Znam" | "_Znaj" | "??2@YAPEAX_K@Z" | "??_U@YAPEAX_K@Z" => {
+            sig("operator new", vec![CType::u64()], vptr(), false)
+        }
+        "_ZdlPv" | "_ZdaPv" | "??3@YAXPEAX@Z" | "??_V@YAXPEAX@Z" => {
+            sig("operator delete", vec![vptr()], CType::Void, false)
+        }
+        "_ZdlPvm" | "_ZdaPvm" | "??3@YAXPEAX_K@Z" | "??_V@YAXPEAX_K@Z" => {
+            sig("operator delete", vec![vptr(), CType::u64()], CType::Void, false)
+        }
+
         // <math.h> (float)
         "sqrtf" | "sinf" | "cosf" | "tanf" | "expf" | "logf" | "fabsf" | "floorf" | "ceilf"
         | "roundf" | "truncf" => sig("sqrtf", vec![CType::f32()], CType::f32(), false),

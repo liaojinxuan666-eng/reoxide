@@ -110,6 +110,8 @@ pub struct BinaryImage {
     pub is_windows_abi: bool,
     pub has_pac: bool,
     pub arch_variant: Option<String>,
+    /// Detected source programming language (`C`, `C++`, `Rust`, or `Go`).
+    pub source_language: crate::demangle::SourceLanguage,
     pub sections: Vec<Section>,
     pub symbols: Vec<Symbol>,
     pub relocations: Vec<Relocation>,
@@ -140,6 +142,7 @@ impl BinaryImage {
             is_windows_abi,
             has_pac: false,
             arch_variant: None,
+            source_language: crate::demangle::SourceLanguage::C,
             sections,
             symbols,
             relocations,
@@ -152,6 +155,8 @@ impl BinaryImage {
     }
 
     pub fn rebuild_indices(&mut self) {
+        self.source_language =
+            crate::demangle::detect_source_language(&self.sections, &self.symbols);
         self.symbol_by_addr.clear();
         for (idx, sym) in self.symbols.iter().enumerate() {
             if sym.addr == 0 && sym.is_external {

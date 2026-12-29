@@ -344,13 +344,47 @@ fn scan_identifiers(code: &str) -> Vec<Token<'_>> {
 
 /// Infers the set of standard headers required by the given decompiled C source, in canonical order.
 pub fn infer_includes(code: &str) -> Vec<&'static str> {
-    infer_includes_with_defined(code, &HashSet::new())
+    infer_includes_for_lang(code, crate::demangle::TargetLanguage::C, &HashSet::new())
 }
 
 /// Like [`infer_includes`], plus an extra set of project-defined symbol names (e.g. functions,
 /// structs, and globals declared in a shared header during multi-file `--split` export) so calls
 /// to user functions with library-like names never pull in conflicting system headers.
 pub fn infer_includes_with_defined(code: &str, extra_defined: &HashSet<&str>) -> Vec<&'static str> {
+    infer_includes_for_lang(code, crate::demangle::TargetLanguage::C, extra_defined)
+}
+
+/// Maps a C standard header name to its C++ `<c*>` counterpart (or `None` to omit, e.g. `stdbool.h`).
+fn map_c_header_to_cpp(c_header: &'static str) -> Option<&'static str> {
+    let mapped = match c_header {
+        "assert.h" => "cassert",
+        "ctype.h" => "cctype",
+        "errno.h" => "cerrno",
+        "float.h" => "cfloat",
+        "inttypes.h" => "cinttypes",
+        "limits.h" => "climits",
+        "math.h" => "cmath",
+        "setjmp.h" => "csetjmp",
+        "signal.h" => "csignal",
+        "stdarg.h" => "cstdarg",
+        "stdbool.h" => return None, // built-in in C++
+        "stddef.h" => "cstddef",
+        "stdint.h" => "cstdint",
+        "stdio.h" => "cstdio",
+        "stdlib.h" => "cstdlib",
+        "string.h" => "cstring",
+        "time.h" => "ctime",
+        other => other, // POSIX headers stay as-is
+    };
+    Some(mapped)
+}
+
+/// Infers required standard headers for the specified target language (`C` or `C++`).
+pub fn infer_includes_for_lang(
+    code: &str,
+    lang: crate::demangle::TargetLanguage,
+    extra_defined: &HashSet<&str>,
+) -> Vec<&'static str> {
     let tokens = scan_identifiers(code);
 
     // Names declared/defined at file scope by the decompiled code itself (functions, globals,
@@ -391,18 +425,36 @@ pub fn infer_includes_with_defined(code: &str, extra_defined: &HashSet<&str>) ->
         needed.remove("stddef.h");
     }
 
-    let mut out: Vec<&'static str> = HEADER_ORDER
+    let mut ordered_c: Vec<&'static str> = HEADER_ORDER
         .iter()
         .copied()
         .filter(|h| needed.contains(h))
         .collect();
     // Any header not listed in HEADER_ORDER (defensive) goes last, alphabetically.
     for h in &needed {
-        if !out.contains(h) {
-            out.push(h);
+        if !ordered_c.contains(h) {
+            ordered_c.push(h);
         }
     }
-    out
+
+    match lang {
+        crate::demangle::TargetLanguage::C => ordered_c,
+        crate::demangle::TargetLanguage::Cpp => {
+            let mut out: Vec<&'static str> = ordered_c
+                .into_iter()
+                .filter_map(map_c_header_to_cpp)
+                .collect();
+            if (code.contains("operator new(")
+                || code.contains("operator new[](")
+                || code.contains("operator delete(")
+                || code.contains("operator delete[]("))
+                && !out.contains(&"new")
+            {
+                out.push("new");
+            }
+            out
+        }
+    }
 }
 
 /// Formats the `#include` block for the given headers (empty string when none are needed).
@@ -422,7 +474,12 @@ pub fn format_include_block(headers: &[&str]) -> String {
 
 /// Prepends the inferred `#include` block to decompiled C source.
 pub fn prepend_includes(code: &str) -> String {
-    let block = format_include_block(&infer_includes(code));
+    prepend_includes_for_lang(code, crate::demangle::TargetLanguage::C)
+}
+
+/// Prepends the inferred `#include` block for the given target language (`C` or `C++`).
+pub fn prepend_includes_for_lang(code: &str, lang: crate::demangle::TargetLanguage) -> String {
+    let block = format_include_block(&infer_includes_for_lang(code, lang, &HashSet::new()));
     let mut out = String::with_capacity(block.len() + code.len());
     out.push_str(&block);
     out.push_str(code);
@@ -482,5 +539,16 @@ mod tests {
             prepend_includes("int f(void) {\n    return 0;\n}\n"),
             "int f(void) {\n    return 0;\n}\n"
         );
+    }
+
+    #[test]
+    fn cpp_headers_map_to_c_wrappers_and_drop_stdbool() {
+        let code = "bool f(double x) {\n    void *p = ::operator new(16);\n    ::operator delete(p);\n    printf(\"%.2f\\n\", sqrt(x));\n    return true;\n}\n";
+        let hdrs = infer_includes_for_lang(
+            code,
+            crate::demangle::TargetLanguage::Cpp,
+            &HashSet::new(),
+        );
+        assert_eq!(hdrs, vec!["cmath", "cstdio", "new"]);
     }
 }

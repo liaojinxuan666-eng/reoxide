@@ -36,10 +36,13 @@ pub fn assign_semantic_names(func: &IrFunction, ast: &[CStmt]) -> HashMap<VarId,
     let mut used_names: HashSet<String> = HashSet::new();
     used_names.insert(func.name.clone());
     for kw in [
-        "int", "long", "char", "void", "float", "double", "bool", "true", "false", "NULL", "for",
-        "while", "do", "if", "else", "switch", "case", "default", "break", "continue", "return",
-        "const", "unsigned", "signed", "short", "struct", "union", "enum", "sizeof", "static",
-        "extern", "typedef", "goto", "auto", "register", "volatile", "inline", "restrict",
+        "int", "long", "char", "void", "float", "double", "bool", "true", "false", "NULL",
+        "nullptr", "for", "while", "do", "if", "else", "switch", "case", "default", "break",
+        "continue", "return", "const", "unsigned", "signed", "short", "struct", "union", "enum",
+        "sizeof", "static", "extern", "typedef", "goto", "auto", "register", "volatile", "inline",
+        "restrict", "class", "namespace", "template", "typename", "public", "private", "protected",
+        "virtual", "override", "new", "delete", "this", "try", "catch", "throw", "using",
+        "operator", "friend", "explicit", "mutable", "noexcept", "constexpr", "decltype",
     ] {
         used_names.insert(kw.to_string());
     }

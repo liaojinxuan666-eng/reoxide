@@ -1,6 +1,7 @@
 pub mod includes;
 pub mod naming;
 
+use crate::demangle::TargetLanguage;
 use crate::ir::{CallTarget, CType, Expr, GlobalDef, GlobalInit, IrFunction, StructDef, UnOp, VarId};
 use crate::structuring::CStmt;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -10,11 +11,13 @@ pub struct EmitOptions {
     pub include_header_comment: bool,
     pub emit_structs: bool,
     pub emit_globals: bool,
-    /// Prepend the inferred standard `#include <...>` directives (`<stdio.h>`, `<stdlib.h>`, ...).
+    /// Prepend the inferred standard `#include <...>` directives (`<stdio.h>`, `<cstdio>`, ...).
     pub emit_includes: bool,
     /// Emit forward declarations for internal functions called before their definition
     /// (for example when `-O2` places `main` before helpers, or for mutual recursion).
     pub emit_prototypes: bool,
+    /// Target source language (`TargetLanguage::C` or `TargetLanguage::Cpp`).
+    pub lang: TargetLanguage,
 }
 
 impl Default for EmitOptions {
@@ -25,8 +28,45 @@ impl Default for EmitOptions {
             emit_globals: true,
             emit_includes: true,
             emit_prototypes: true,
+            lang: TargetLanguage::C,
         }
     }
+}
+
+/// Metadata for emitting a C++ class/struct member function (`Ret ns::Class::method(...) [const]`).
+#[derive(Debug, Clone)]
+pub struct CppMethodInfo {
+    pub namespaces: Vec<String>,
+    pub class_name: String,
+    pub qualified_class: String,
+    pub method_name: String,
+    pub is_const: bool,
+}
+
+/// Rewrite rule for calling/defining a demangled C++ internal function.
+#[derive(Debug, Clone)]
+pub enum CppCalleeRewrite {
+    FreeFunc {
+        namespaces: Vec<String>,
+        short_name: String,
+        qualified_name: String,
+        param_types: Vec<CType>,
+    },
+    Method {
+        info: CppMethodInfo,
+        param_types: Vec<CType>,
+    },
+}
+
+/// Cross-function C++ symbol/type context passed into emission when `lang == TargetLanguage::Cpp`.
+#[derive(Debug, Clone, Default)]
+pub struct CppEmitContext {
+    /// Raw mangled symbol name -> C++ callee rewrite.
+    pub callees: HashMap<String, CppCalleeRewrite>,
+    /// Raw mangled symbol name -> inferred return type (used for `void *` -> `T *` `static_cast`).
+    pub return_types: HashMap<String, CType>,
+    /// Qualified struct/class name -> member method declarations to place inside `struct { ... };`.
+    pub class_methods: HashMap<String, Vec<String>>,
 }
 
 /// Maps glibc `_FORTIFY_SOURCE` / ISO C99 alias entry points back to the portable libc call.
@@ -164,9 +204,19 @@ fn emit_global_defs_with_linkage(globals: &[GlobalDef], is_static: bool) -> Stri
 
 /// Emits C `typedef struct` definitions with ABI-exact natural alignment and explicit padding only when needed.
 pub fn emit_struct_defs(structs: &[StructDef]) -> String {
+    emit_struct_defs_for_lang(structs, TargetLanguage::C, &HashMap::new())
+}
+
+/// Emits struct definitions tailored for the target language (`typedef struct` in C,
+/// `struct Name { ... };` with optional namespaces & member method declarations in C++).
+pub fn emit_struct_defs_for_lang(
+    structs: &[StructDef],
+    lang: TargetLanguage,
+    class_methods: &HashMap<String, Vec<String>>,
+) -> String {
     let mut out = String::new();
     for s in structs {
-        out.push_str(&format!("typedef struct {} {{\n", s.name));
+        let mut fields_out = String::new();
         let mut cur_off: i64 = 0;
         for f in &s.fields {
             let align = c_type_align(&f.ty) as i64;
@@ -177,12 +227,63 @@ pub fn emit_struct_defs(structs: &[StructDef]) -> String {
             };
             if f.offset > aligned_cur {
                 let gap = f.offset - cur_off;
-                out.push_str(&format!("    char _pad_{cur_off:x}[{gap}];\n"));
+                fields_out.push_str(&format!("    char _pad_{cur_off:x}[{gap}];\n"));
             }
-            out.push_str(&format!("    {};\n", f.ty.format_decl(&f.name)));
+            let decl = if lang == TargetLanguage::Cpp {
+                let raw = f.ty.format_decl(&f.name);
+                raw.strip_prefix("struct ").unwrap_or(&raw).to_string()
+            } else {
+                f.ty.format_decl(&f.name)
+            };
+            fields_out.push_str(&format!("    {decl};\n"));
             cur_off = f.offset + f.ty.byte_size() as i64;
         }
-        out.push_str(&format!("}} {};\n\n", s.name));
+
+        match lang {
+            TargetLanguage::C => {
+                out.push_str(&format!("typedef struct {} {{\n{fields_out}}} {};\n\n", s.name, s.name));
+            }
+            TargetLanguage::Cpp => {
+                let (ns_parts, short_name): (Vec<&str>, &str) = match s.name.rsplit_once("::") {
+                    Some((ns, short)) => (ns.split("::").collect(), short),
+                    None => (Vec::new(), s.name.as_str()),
+                };
+                if let Some(methods) = class_methods.get(&s.name) {
+                    for mdecl in methods {
+                        fields_out.push_str(&format!("    {mdecl};\n"));
+                    }
+                }
+                let struct_block = format!("struct {short_name} {{\n{fields_out}}};\n");
+                if ns_parts.is_empty() {
+                    out.push_str(&struct_block);
+                    out.push('\n');
+                } else {
+                    out.push_str(&wrap_in_namespaces(&ns_parts, &struct_block));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Wraps a C++ declaration or definition block inside nested `namespace foo { ... } // namespace foo`.
+pub fn wrap_in_namespaces(namespaces: &[&str], inner: &str) -> String {
+    if namespaces.is_empty() {
+        return inner.to_string();
+    }
+    let mut out = String::new();
+    for ns in namespaces {
+        out.push_str(&format!("namespace {ns} {{\n"));
+    }
+    out.push('\n');
+    out.push_str(inner);
+    if !inner.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    for ns in namespaces.iter().rev() {
+        out.push_str(&format!("}} // namespace {ns}\n"));
     }
     out
 }
@@ -201,52 +302,179 @@ fn c_type_align(ty: &CType) -> u64 {
 /// names as [`emit_c_function`], suitable for both definitions and forward declarations.
 pub fn format_c_signature(func: &IrFunction, ast: &[CStmt]) -> String {
     let names = naming::assign_semantic_names(func, ast);
-    format_c_signature_with_names(func, &names)
+    format_signature_inner(func, &names, TargetLanguage::C, None)
 }
 
-fn format_c_signature_with_names(func: &IrFunction, names: &HashMap<VarId, String>) -> String {
+/// Formats a function or C++ method signature for the specified target language and context.
+pub fn format_signature_with_context(
+    func: &IrFunction,
+    ast: &[CStmt],
+    lang: TargetLanguage,
+    cpp_ctx: Option<&CppEmitContext>,
+) -> String {
+    let names = naming::assign_semantic_names(func, ast);
+    format_signature_inner(func, &names, lang, cpp_ctx)
+}
+
+/// Formats the in-class member method declaration (`double length() const`, `void scale(double a)`)
+/// placed inside a C++ `struct Class { ... };` body.
+pub fn format_member_method_decl(
+    func: &IrFunction,
+    ast: &[CStmt],
+    method: &CppMethodInfo,
+) -> String {
+    let names = naming::assign_semantic_names(func, ast);
+    let ret_ty = func.ret_type.to_c_type();
+    let params_str = format_param_slice(&func.params[1..], &names, false, TargetLanguage::Cpp);
+    let const_suf = if method.is_const { " const" } else { "" };
+    if ret_ty.ends_with('*') {
+        format!("{ret_ty}{}({params_str}){const_suf}", method.method_name)
+    } else {
+        format!("{ret_ty} {}({params_str}){const_suf}", method.method_name)
+    }
+}
+
+fn format_param_slice(
+    params: &[crate::ir::ParamInfo],
+    names: &HashMap<VarId, String>,
+    is_main: bool,
+    lang: TargetLanguage,
+) -> String {
+    if params.is_empty() {
+        return match lang {
+            TargetLanguage::C => "void".to_string(),
+            TargetLanguage::Cpp => String::new(),
+        };
+    }
+    if is_main && params.len() == 1 {
+        let p0 = names
+            .get(&params[0].id)
+            .cloned()
+            .unwrap_or_else(|| "argc".to_string());
+        return format!("int {p0}, char **argv");
+    }
+    params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let pname = names
+                .get(&p.id)
+                .cloned()
+                .unwrap_or_else(|| format!("arg{idx}"));
+            if is_main && params.len() == 2 {
+                if idx == 0 {
+                    format!("int {pname}")
+                } else {
+                    format!("char **{pname}")
+                }
+            } else {
+                p.ty.format_decl(&pname)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_signature_inner(
+    func: &IrFunction,
+    names: &HashMap<VarId, String>,
+    lang: TargetLanguage,
+    cpp_ctx: Option<&CppEmitContext>,
+) -> String {
     let ret_ty = if func.name == "main" {
         "int".to_string()
     } else {
         func.ret_type.to_c_type()
     };
 
-    let params_str = if func.params.is_empty() {
-        "void".to_string()
-    } else if func.name == "main" && func.params.len() == 1 {
-        let p0 = names
-            .get(&func.params[0].id)
-            .cloned()
-            .unwrap_or_else(|| "argc".to_string());
-        format!("int {p0}, char **argv")
-    } else {
-        func.params
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                let pname = names
-                    .get(&p.id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("arg{idx}"));
-                if func.name == "main" && func.params.len() == 2 {
-                    if idx == 0 {
-                        format!("int {pname}")
-                    } else {
-                        format!("char **{pname}")
-                    }
+    if lang == TargetLanguage::Cpp
+        && let Some(ctx) = cpp_ctx
+        && let Some(rw) = ctx.callees.get(&func.name)
+    {
+        match rw {
+            CppCalleeRewrite::Method { info, .. } => {
+                let params_str = if func.params.len() > 1 {
+                    format_param_slice(&func.params[1..], names, false, lang)
                 } else {
-                    p.ty.format_decl(&pname)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+                    String::new()
+                };
+                let const_suf = if info.is_const { " const" } else { "" };
+                let full_name = format!("{}::{}", info.qualified_class, info.method_name);
+                return if ret_ty.ends_with('*') {
+                    format!("{ret_ty}{full_name}({params_str}){const_suf}")
+                } else {
+                    format!("{ret_ty} {full_name}({params_str}){const_suf}")
+                };
+            }
+            CppCalleeRewrite::FreeFunc { short_name, .. } => {
+                let params_str = format_param_slice(&func.params, names, func.name == "main", lang);
+                return if ret_ty.ends_with('*') {
+                    format!("{ret_ty}{short_name}({params_str})")
+                } else {
+                    format!("{ret_ty} {short_name}({params_str})")
+                };
+            }
+        }
+    }
 
+    let params_str = format_param_slice(&func.params, names, func.name == "main", lang);
     if ret_ty.ends_with('*') {
         format!("{ret_ty}{}({params_str})", func.name)
     } else {
         format!("{ret_ty} {}({params_str})", func.name)
     }
+}
+
+/// Returns `true` if any statement in `ast` assigns to, updates, or takes the address of `target`.
+pub fn ast_writes_var(ast: &[CStmt], target: VarId) -> bool {
+    for st in ast {
+        match st {
+            CStmt::Assign { dst, .. }
+            | CStmt::CompoundAssign { dst, .. }
+            | CStmt::IncDec { dst, .. }
+                if *dst == target =>
+            {
+                return true;
+            }
+            CStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if ast_writes_var(then_body, target) || ast_writes_var(else_body, target) {
+                    return true;
+                }
+            }
+            CStmt::While { body, .. } | CStmt::DoWhile { body, .. } => {
+                if ast_writes_var(body, target) {
+                    return true;
+                }
+            }
+            CStmt::For {
+                init, step, body, ..
+            } => {
+                if init
+                    .as_deref()
+                    .is_some_and(|s| ast_writes_var(std::slice::from_ref(s), target))
+                    || step
+                        .as_deref()
+                        .is_some_and(|s| ast_writes_var(std::slice::from_ref(s), target))
+                    || ast_writes_var(body, target)
+                {
+                    return true;
+                }
+            }
+            CStmt::Switch { cases, default, .. } => {
+                if cases.iter().any(|(_, b)| ast_writes_var(b, target))
+                    || default.as_deref().is_some_and(|d| ast_writes_var(d, target))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Collects all direct callee names referenced anywhere in a structured function AST.
@@ -355,10 +583,33 @@ fn collect_direct_calls_expr(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
-/// Emits clean, compilable, idiomatic C source code from a structured function AST.
+/// Emits clean, compilable, idiomatic C (or C++) source code from a structured function AST.
 pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> String {
-    let names = naming::assign_semantic_names(func, ast);
+    emit_c_function_with_context(func, ast, opts, None)
+}
+
+/// Like [`emit_c_function`], with optional cross-function C++ context for namespaces, overloads,
+/// member methods, and `void *` -> `T *` casts.
+pub fn emit_c_function_with_context(
+    func: &IrFunction,
+    ast: &[CStmt],
+    opts: &EmitOptions,
+    cpp_ctx: Option<&CppEmitContext>,
+) -> String {
+    let mut names = naming::assign_semantic_names(func, ast);
     let param_set: HashSet<VarId> = func.params.iter().map(|p| p.id).collect();
+
+    let is_cpp = opts.lang == TargetLanguage::Cpp;
+    let fn_rewrite = if is_cpp {
+        cpp_ctx.and_then(|c| c.callees.get(&func.name))
+    } else {
+        None
+    };
+
+    // For C++ member methods, bind parameter 0 to `this`.
+    if matches!(fn_rewrite, Some(CppCalleeRewrite::Method { .. })) && !func.params.is_empty() {
+        names.insert(func.params[0].id, "this".to_string());
+    }
 
     // Detect contiguous stack arrays whose base address is taken (`int nums[5] = {5, 1, 4, 2, 3};`).
     let stack_arrays = detect_stack_arrays(ast, func);
@@ -395,28 +646,35 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
         .filter(|v| !for_scoped_vars.contains(v) && !inline_block_vars.contains(v))
         .collect();
 
-    let mut out = String::new();
+    let mut prefix = String::new();
     if opts.emit_structs && !func.structs.is_empty() {
-        out.push_str(&emit_struct_defs(&func.structs));
+        let empty_methods = HashMap::new();
+        let methods = cpp_ctx
+            .map(|c| &c.class_methods)
+            .unwrap_or(&empty_methods);
+        prefix.push_str(&emit_struct_defs_for_lang(&func.structs, opts.lang, methods));
     }
     if opts.emit_globals && !func.globals.is_empty() {
-        out.push_str(&emit_global_defs(&func.globals));
+        prefix.push_str(&emit_global_defs(&func.globals));
     }
+
+    let mut fn_out = String::new();
     if opts.include_header_comment {
-        out.push_str(&format!(
-            "// Function: {} @ {:#x} ({})\n",
-            func.name, func.addr, func.arch
+        let display = crate::demangle::demangle_display(&func.name);
+        fn_out.push_str(&format!(
+            "// Function: {display} @ {:#x} ({})\n",
+            func.addr, func.arch
         ));
     }
 
     // Function signature
-    let sig = format_c_signature_with_names(func, &names);
-    out.push_str(&format!("{sig} {{\n"));
+    let sig = format_signature_inner(func, &names, opts.lang, cpp_ctx);
+    fn_out.push_str(&format!("{sig} {{\n"));
 
-    // Standard C `main` only permits 0 or 2 arguments; silence `-Wunused-parameter` when one is unused.
+    // Standard C/C++ `main` only permits 0 or 2 arguments; silence `-Wunused-parameter` when one is unused.
     if func.name == "main" {
         if func.params.len() == 1 {
-            out.push_str("    (void)argv;\n");
+            fn_out.push_str("    (void)argv;\n");
         } else if func.params.len() == 2 {
             let mut used_in_body: Vec<VarId> = Vec::new();
             let mut seen_used: BTreeSet<VarId> = BTreeSet::new();
@@ -426,7 +684,7 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
                 if !seen_used.contains(&p.id)
                     && let Some(pname) = names.get(&p.id)
                 {
-                    out.push_str(&format!("    (void){pname};\n"));
+                    fn_out.push_str(&format!("    (void){pname};\n"));
                 }
             }
         }
@@ -437,7 +695,7 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
     for v in &hoisted_locals {
         let ty = var_c_type(*v, func);
         let vname = names.get(v).cloned().unwrap_or_else(|| v.to_string());
-        out.push_str(&format!("    {};\n", ty.format_decl(&vname)));
+        fn_out.push_str(&format!("    {};\n", ty.format_decl(&vname)));
         declared.insert(*v);
     }
 
@@ -452,15 +710,28 @@ pub fn emit_c_function(func: &IrFunction, ast: &[CStmt], opts: &EmitOptions) -> 
         array_init_consumed: HashSet::new(),
         emitted_arrays: HashSet::new(),
         declared,
-        out,
+        lang: opts.lang,
+        cpp_ctx,
+        out: fn_out,
     };
 
     emitter.emit_stmts(ast, 1, true);
     emitter.out.push_str("}\n");
-    if opts.emit_includes {
-        includes::prepend_includes(&emitter.out)
+
+    let body = if let Some(CppCalleeRewrite::FreeFunc { namespaces, .. }) = fn_rewrite
+        && !namespaces.is_empty()
+    {
+        let ns_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+        wrap_in_namespaces(&ns_refs, &emitter.out)
     } else {
         emitter.out
+    };
+
+    let full = format!("{prefix}{body}");
+    if opts.emit_includes {
+        includes::prepend_includes_for_lang(&full, opts.lang)
+    } else {
+        full
     }
 }
 
@@ -484,10 +755,55 @@ struct Emitter<'a> {
     array_init_consumed: HashSet<VarId>,
     emitted_arrays: HashSet<VarId>,
     declared: HashSet<VarId>,
+    lang: TargetLanguage,
+    cpp_ctx: Option<&'a CppEmitContext>,
     out: String,
 }
 
 impl<'a> Emitter<'a> {
+    fn is_cpp(&self) -> bool {
+        self.lang == TargetLanguage::Cpp
+    }
+
+    fn call_returns_void_ptr(&self, expr: &Expr) -> bool {
+        let Expr::Call {
+            target: CallTarget::Direct { name: Some(n), .. },
+            ..
+        } = expr
+        else {
+            return false;
+        };
+        if let Some(sig) = crate::ir::abi::lookup_stdlib_signature(n) {
+            return matches!(sig.ret, CType::Ptr { ref inner, .. } if matches!(inner.as_ref(), CType::Void));
+        }
+        if let Some(ctx) = self.cpp_ctx
+            && let Some(ret) = ctx.return_types.get(n)
+        {
+            return matches!(ret, CType::Ptr { inner, .. } if matches!(inner.as_ref(), CType::Void));
+        }
+        false
+    }
+
+    fn maybe_cpp_ptr_cast(&self, rhs: String, expected: &CType, expr: &Expr) -> String {
+        if !self.is_cpp() {
+            return rhs;
+        }
+        let CType::Ptr { inner, .. } = expected else {
+            return rhs;
+        };
+        if matches!(inner.as_ref(), CType::Void) {
+            return rhs;
+        }
+        let is_void_ptr_var = matches!(expr, Expr::Var { id, .. } if matches!(
+            self.func.var_types.get(id),
+            Some(CType::Ptr { inner: vi, .. }) if matches!(vi.as_ref(), CType::Void)
+        ));
+        if self.call_returns_void_ptr(expr) || is_void_ptr_var {
+            return format!("static_cast<{}>({rhs})", expected.to_c_type());
+        }
+        rhs
+    }
+
     fn indent(&mut self, level: usize) {
         for _ in 0..level {
             self.out.push_str("    ");
@@ -541,12 +857,16 @@ impl<'a> Emitter<'a> {
 
                 self.indent(level);
                 let vname = self.var_name(*dst);
-                let dst_is_fp = var_c_type(*dst, self.func).is_float();
-                let rhs = self.format_expr_ctx(value, 0, dst_is_fp);
+                let dst_ty = var_c_type(*dst, self.func);
+                let dst_is_fp = dst_ty.is_float();
+                let rhs = self.maybe_cpp_ptr_cast(
+                    self.format_expr_ctx(value, 0, dst_is_fp),
+                    &dst_ty,
+                    value,
+                );
                 if self.inline_block_vars.contains(dst) && self.declared.insert(*dst) {
-                    let ty = var_c_type(*dst, self.func);
                     self.out
-                        .push_str(&format!("{} = {rhs};\n", ty.format_decl(&vname)));
+                        .push_str(&format!("{} = {rhs};\n", dst_ty.format_decl(&vname)));
                 } else {
                     self.out.push_str(&format!("{vname} = {rhs};\n"));
                 }
@@ -784,7 +1104,11 @@ impl<'a> Emitter<'a> {
                 self.indent(level);
                 match opt {
                     Some(e) => {
-                        let s = self.format_expr(e, 0);
+                        let s = self.maybe_cpp_ptr_cast(
+                            self.format_expr(e, 0),
+                            &self.func.ret_type,
+                            e,
+                        );
                         self.out.push_str(&format!("return {s};\n"));
                     }
                     None => self.out.push_str("return;\n"),
@@ -892,13 +1216,14 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            // Format pointer null check cleanly as `head != NULL` / `head == NULL`!
+            // Format pointer null check cleanly as `head != NULL` (C) / `head != nullptr` (C++)!
             if matches!(op, crate::ir::CmpOp::Eq | crate::ir::CmpOp::Ne)
                 && self.is_pointer_expr(lhs)
                 && matches!(rhs.as_ref(), Expr::IntLit { value: 0, .. })
             {
                 let l = self.format_expr(lhs, 9);
-                return format!("{l} {} NULL", op.c_symbol());
+                let null_lit = if self.is_cpp() { "nullptr" } else { "NULL" };
+                return format!("{l} {} {null_lit}", op.c_symbol());
             }
         }
         self.format_expr(cond, 0)
@@ -1071,6 +1396,64 @@ impl<'a> Emitter<'a> {
                 wrap_if(out, 3, parent_prec)
             }
             Expr::Call { target, args, .. } => {
+                if self.is_cpp()
+                    && let CallTarget::Direct { name: Some(n), .. } = target
+                {
+                    // C++ runtime allocation / deallocation calls.
+                    match n.as_str() {
+                        "_Znwm" | "_Znwj" | "??2@YAPEAX_K@Z" if !args.is_empty() => {
+                            return format!("::operator new({})", self.format_expr(&args[0], 0));
+                        }
+                        "_Znam" | "_Znaj" | "??_U@YAPEAX_K@Z" if !args.is_empty() => {
+                            return format!("::operator new[]({})", self.format_expr(&args[0], 0));
+                        }
+                        "_ZdlPv" | "_ZdlPvm" | "??3@YAXPEAX@Z" | "??3@YAXPEAX_K@Z"
+                            if !args.is_empty() =>
+                        {
+                            return format!(
+                                "::operator delete({})",
+                                self.format_expr(&args[0], 0)
+                            );
+                        }
+                        "_ZdaPv" | "_ZdaPvm" | "??_V@YAXPEAX@Z" | "??_V@YAXPEAX_K@Z"
+                            if !args.is_empty() =>
+                        {
+                            return format!(
+                                "::operator delete[]({})",
+                                self.format_expr(&args[0], 0)
+                            );
+                        }
+                        _ => {}
+                    }
+                    if let Some(rw) = self.cpp_ctx.and_then(|c| c.callees.get(n)) {
+                        match rw {
+                            CppCalleeRewrite::Method { info, param_types } if !args.is_empty() => {
+                                let recv = self.format_cpp_arg(&args[0], param_types.first());
+                                let rest: Vec<String> = args[1..]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, a)| {
+                                        self.format_cpp_arg(a, param_types.get(i + 1))
+                                    })
+                                    .collect();
+                                return format!("{recv}->{}({})", info.method_name, rest.join(", "));
+                            }
+                            CppCalleeRewrite::FreeFunc {
+                                qualified_name,
+                                param_types,
+                                ..
+                            } => {
+                                let args_s: Vec<String> = args
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, a)| self.format_cpp_arg(a, param_types.get(i)))
+                                    .collect();
+                                return format!("{qualified_name}({})", args_s.join(", "));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let mut dropped: &[usize] = &[];
                 let callee = match target {
                     CallTarget::Direct { addr, name } => match name {
@@ -1088,16 +1471,57 @@ impl<'a> Emitter<'a> {
                     },
                     CallTarget::Indirect(e) => format!("(*{})", self.format_expr(e, 0)),
                 };
+                let stdlib_params = match target {
+                    CallTarget::Direct { name: Some(n), .. } if self.is_cpp() => {
+                        crate::ir::abi::lookup_stdlib_signature(n).map(|s| s.params)
+                    }
+                    _ => None,
+                };
                 let args_s: Vec<String> = args
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| !dropped.contains(i))
-                    .map(|(_, a)| self.format_expr(a, 0))
+                    .map(|(i, a)| {
+                        if self.is_cpp() {
+                            let expected = stdlib_params.as_ref().and_then(|ps| ps.get(i));
+                            self.format_cpp_arg(a, expected)
+                        } else {
+                            self.format_expr(a, 0)
+                        }
+                    })
                     .collect();
                 format!("{callee}({})", args_s.join(", "))
             }
             Expr::FlagCond(_) => "0".into(),
         }
+    }
+
+    fn format_cpp_arg(&self, arg: &Expr, expected: Option<&CType>) -> String {
+        let s = self.format_expr(arg, 0);
+        let Some(exp @ CType::Ptr { inner, .. }) = expected else {
+            return s;
+        };
+        if matches!(inner.as_ref(), CType::Void) {
+            return s;
+        }
+        // Stack arrays (e.g. `double nums[2]` backing a stack-allocated `Vec2`) or mismatched
+        // pointers passed to a `Struct *` parameter need `reinterpret_cast` in C++.
+        if matches!(inner.as_ref(), CType::Struct(_)) {
+            let is_stack_arr = matches!(arg, Expr::AddrOf(inner_e) if matches!(
+                inner_e.as_ref(),
+                Expr::Var { id, .. } if self.array_by_base.contains_key(id)
+            ));
+            let is_mismatched_var = matches!(arg, Expr::Var { id, .. } if self
+                .func
+                .var_types
+                .get(id)
+                .is_none_or(|t| !matches!(t, CType::Ptr { inner: ti, .. } if ti == inner)));
+            if is_stack_arr || is_mismatched_var {
+                return format!("reinterpret_cast<{}>({s})", exp.to_c_type());
+            }
+            return s;
+        }
+        self.maybe_cpp_ptr_cast(s, exp, arg)
     }
 }
 

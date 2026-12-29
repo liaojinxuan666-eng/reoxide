@@ -1,31 +1,34 @@
 use reoxide_core::arch::disassemble_range;
 use reoxide_core::cfg::format_cfg_dot;
 use reoxide_core::codegen::EmitOptions;
-use reoxide_core::{sanitize_file_stem, Engine};
+use reoxide_core::demangle::{demangle_display, demangle_symbol};
+use reoxide_core::{sanitize_file_stem, Engine, TargetLanguage};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::str::FromStr;
 
 fn print_usage() {
     eprintln!(
         "\
-ReOxide — Zero-Dependency Rust Disassembler & Idiomatic C Decompiler
+ReOxide — Zero-Dependency Rust Disassembler & Idiomatic C/C++ Decompiler
 
 USAGE:
     reoxide <COMMAND> <BINARY> [OPTIONS]
 
 COMMANDS:
-    info      <binary>                     Show binary format, arch, entry point, sections summary
+    info      <binary>                     Show binary format, arch, detected language, entry point
     sections  <binary>                     List all sections with virtual addresses and permissions
-    symbols   <binary> [--all]             List functions and symbols
+    symbols   <binary> [--all] [--raw]     List functions and symbols (demangled by default)
     strings   <binary> [--min-len N]       Extract printable strings from read-only/data sections
     disasm    <binary> [func|0xaddr]       Disassemble a function (or all user functions)
     ir        <binary> <func|0xaddr>       Print optimized Medium-Level IR for a function
     cfg       <binary> <func|0xaddr>       Export Control Flow Graph in Graphviz DOT format
-    decompile <binary> [func|0xaddr]       Decompile function(s) into clean idiomatic C code
+    decompile <binary> [func|0xaddr]       Decompile function(s) into clean idiomatic C or C++ code
+              [--lang auto|c|cpp]          Target output language (default: auto from binary)
               [--all] [--headers]          (auto-inserts the required #include <...> lines)
               [--no-includes] [-o out.c]
-              [--split [-o dir]]           Split into per-function .c files + shared .h (+ globals.c)
+              [--split [-o dir]]           Split into per-function .c/.cpp + shared .h/.hpp (+ globals)
                                            in the binary's directory (or custom dir via -o)
 "
     );
@@ -64,6 +67,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(ref variant) = img.arch_variant {
                 println!("Variant:     {variant}");
             }
+            println!("Language:    {}", img.source_language);
             println!("Endianness:  {:?}", img.endian);
             println!("Entry Point: {:#x}", img.entry_point);
             println!("Image Base:  {:#x}", img.image_base);
@@ -94,6 +98,14 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "symbols" => {
             let show_all = rest.iter().any(|a| a == "--all");
+            let raw_names = rest.iter().any(|a| a == "--raw");
+            let fmt_name = |name: &str| -> String {
+                if raw_names {
+                    name.to_string()
+                } else {
+                    demangle_display(name)
+                }
+            };
             if show_all {
                 println!("{:<14} {:<10} {:<10} NAME", "ADDR", "SIZE", "KIND");
                 for sym in &img.symbols {
@@ -102,13 +114,13 @@ fn run(args: &[String]) -> Result<(), String> {
                         sym.addr,
                         sym.size,
                         format!("{:?}", sym.kind),
-                        sym.name
+                        fmt_name(&sym.name)
                     );
                 }
             } else {
                 println!("{:<14} {:<10} FUNCTION", "ADDR", "SIZE");
                 for f in img.functions(false) {
-                    println!("{:#012x}   {:#08x}   {}", f.addr, f.size, f.name);
+                    println!("{:#012x}   {:#08x}   {}", f.addr, f.size, fmt_name(&f.name));
                 }
             }
         }
@@ -134,7 +146,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 if idx > 0 {
                     println!();
                 }
-                println!("<{}> ({:#x}, {} bytes):", sp.name, sp.addr, sp.size);
+                let display = demangle_display(&sp.name);
+                println!("<{display}> ({:#x}, {} bytes):", sp.addr, sp.size);
                 let insns =
                     disassemble_range(img, sp.addr, sp.size).map_err(|e| e.to_string())?;
                 for insn in insns {
@@ -167,16 +180,27 @@ fn run(args: &[String]) -> Result<(), String> {
         "decompile" => {
             let mut show_all = false;
             let mut split = false;
+            let mut lang_opt: Option<TargetLanguage> = None;
             let mut opts = EmitOptions::default();
             let mut output: Option<&str> = None;
             let mut target: Option<&str> = None;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
+                if let Some(val) = a.strip_prefix("--lang=") {
+                    lang_opt = parse_cli_lang(val)?;
+                    continue;
+                }
                 match a.as_str() {
                     "--all" => show_all = true,
                     "--split" => split = true,
                     "--headers" => opts.include_header_comment = true,
                     "--no-includes" => opts.emit_includes = false,
+                    "--lang" => {
+                        let val = it
+                            .next()
+                            .ok_or_else(|| "missing language after `--lang` (c|cpp|auto)".to_string())?;
+                        lang_opt = parse_cli_lang(val)?;
+                    }
                     "-o" | "--output" => {
                         output = Some(
                             it.next()
@@ -189,6 +213,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     s => target = Some(s),
                 }
             }
+            opts.lang = lang_opt.unwrap_or_else(|| TargetLanguage::from_source(img.source_language));
+
             if split {
                 let bin_path = Path::new(path);
                 let out_dir = match output {
@@ -207,7 +233,19 @@ fn run(args: &[String]) -> Result<(), String> {
                     std::fs::create_dir_all(&out_dir).map_err(|e| {
                         format!("failed to create directory `{}`: {e}", out_dir.display())
                     })?;
-                    let fname = format!("{}.c", sanitize_file_stem(&span.name, "func"));
+                    let raw_stem = if opts.lang == TargetLanguage::Cpp
+                        && let Some(d) = demangle_symbol(&span.name)
+                        && d.has_plain_cpp_ident()
+                    {
+                        d.qualified_name().replace("::", "_")
+                    } else {
+                        span.name.clone()
+                    };
+                    let fname = format!(
+                        "{}.{}",
+                        sanitize_file_stem(&raw_stem, "func"),
+                        opts.lang.source_ext()
+                    );
                     let dest = out_dir.join(fname);
                     std::fs::write(&dest, &code)
                         .map_err(|e| format!("failed to write `{}`: {e}", dest.display()))?;
@@ -264,4 +302,12 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn parse_cli_lang(val: &str) -> Result<Option<TargetLanguage>, String> {
+    if val.eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        TargetLanguage::from_str(val).map(Some)
+    }
 }

@@ -193,3 +193,111 @@ int main(void) {
     assert!(!single_dir.join("main.c").exists());
 }
 
+#[test]
+fn cli_multi_language_cpp_info_symbols_and_split() {
+    let src = r#"
+#include <cstdio>
+namespace ns {
+int triple(int x) { return x * 3; }
+}
+int main() {
+    std::printf("%d\n", ns::triple(14));
+    return 0;
+}
+"#;
+    let src_path = temp_path("cli_cpp.cpp");
+    let bin_path = temp_path("cli_cpp_bin");
+    let split_dir = temp_path("cli_cpp_split");
+    let _ = std::fs::remove_dir_all(&split_dir);
+    std::fs::write(&src_path, src).unwrap();
+
+    let gxx = Command::new("g++")
+        .args([
+            "-O0",
+            "-fno-exceptions",
+            src_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("g++ must be available");
+    assert!(gxx.success());
+
+    let reoxide = env!("CARGO_BIN_EXE_reoxide");
+
+    // 1. `info` reports detected `Language:    C++`.
+    let info = Command::new(reoxide)
+        .args(["info", bin_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    assert!(String::from_utf8_lossy(&info.stdout).contains("Language:    C++"));
+
+    // 2. `symbols` demangles by default; `--raw` preserves mangled names.
+    let syms = Command::new(reoxide)
+        .args(["symbols", bin_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&syms.stdout).contains("ns::triple(int)"));
+
+    let raw_syms = Command::new(reoxide)
+        .args(["symbols", bin_path.to_str().unwrap(), "--raw"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&raw_syms.stdout).contains("_ZN2ns6tripleEi"));
+
+    // 3. `decompile` auto-selects C++ (`<cstdio>`, `namespace ns`), while `--lang c` emits C (`<stdio.h>`).
+    let dec_auto = Command::new(reoxide)
+        .args(["decompile", bin_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let auto_s = String::from_utf8_lossy(&dec_auto.stdout);
+    assert!(auto_s.contains("#include <cstdio>\n"), "{auto_s}");
+    assert!(auto_s.contains("namespace ns"), "{auto_s}");
+
+    let dec_c = Command::new(reoxide)
+        .args(["decompile", bin_path.to_str().unwrap(), "--lang", "c"])
+        .output()
+        .unwrap();
+    let c_s = String::from_utf8_lossy(&dec_c.stdout);
+    assert!(c_s.contains("#include <stdio.h>\n"), "{c_s}");
+    assert!(!c_s.contains("namespace ns"), "{c_s}");
+
+    // 4. `--split` on a C++ binary generates `.hpp` + `.cpp` files that compile & link with g++.
+    let split = Command::new(reoxide)
+        .args([
+            "decompile",
+            bin_path.to_str().unwrap(),
+            "--split",
+            "-o",
+            split_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(split.status.success(), "{}", String::from_utf8_lossy(&split.stderr));
+    assert!(split_dir.join("cli_cpp_bin.hpp").is_file());
+    assert!(split_dir.join("ns_triple.cpp").is_file());
+    assert!(split_dir.join("main.cpp").is_file());
+
+    let rebuilt = temp_path("cli_cpp_split_rebuilt");
+    let link = Command::new("g++")
+        .args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            split_dir.join("ns_triple.cpp").to_str().unwrap(),
+            split_dir.join("main.cpp").to_str().unwrap(),
+            "-o",
+            rebuilt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    assert_eq!(
+        Command::new(&bin_path).output().unwrap().stdout,
+        Command::new(&rebuilt).output().unwrap().stdout
+    );
+}
+
+

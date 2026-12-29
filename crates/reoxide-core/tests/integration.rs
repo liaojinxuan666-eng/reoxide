@@ -1245,6 +1245,243 @@ int main(void) {
     );
 }
 
+#[test]
+fn multi_language_cpp_rust_go_detection_demangling_and_roundtrip() {
+    use reoxide_core::{SourceLanguage, TargetLanguage};
+
+    // --- 1. C++ binary: namespaces, overloads, const/non-const class methods, single-file & --split round-trip ---
+    let cpp_src = r#"
+#include <cstdio>
+#include <cmath>
+
+namespace math {
+struct Vec2 {
+    double x;
+    double y;
+    double length() const {
+        return std::sqrt(x * x + y * y);
+    }
+    void scale(double factor) {
+        x *= factor;
+        y *= factor;
+    }
+};
+
+int clamp_val(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+} // namespace math
+
+int add_overloaded(int a, int b) { return a + b; }
+double add_overloaded(double a, double b) { return a + b; }
+
+int main() {
+    math::Vec2 v{3.0, 4.0};
+    v.scale(2.0);
+    std::printf("len=%.2f c=%d i=%d d=%.1f\n",
+        v.length(), math::clamp_val(15, 0, 10),
+        add_overloaded(3, 4), add_overloaded(1.5, 2.5));
+    return 0;
+}
+"#;
+    let cpp_path = temp_path("ml_demo.cpp");
+    let cpp_bin = temp_path("ml_demo_bin");
+    std::fs::write(&cpp_path, cpp_src).unwrap();
+    let gxx = Command::new("g++")
+        .args([
+            "-O0",
+            "-fno-exceptions",
+            cpp_path.to_str().unwrap(),
+            "-o",
+            cpp_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("g++ must be available");
+    assert!(gxx.success(), "g++ failed compiling ml_demo.cpp");
+
+    let eng = Engine::from_file(&cpp_bin).unwrap();
+    assert_eq!(eng.image.source_language, SourceLanguage::Cpp);
+
+    // Demangled function lookup by qualified name.
+    assert!(eng.find_function("math::clamp_val").is_ok());
+    assert!(eng.find_function("math::Vec2::length").is_ok());
+
+    let cpp_opts = EmitOptions {
+        lang: TargetLanguage::Cpp,
+        ..EmitOptions::default()
+    };
+
+    // Single-file C++ output & g++ -std=c++17 -Wall -Wextra -Werror round-trip.
+    let dec_cpp = eng.decompile_all(false, &cpp_opts).unwrap();
+    assert!(dec_cpp.contains("#include <cmath>\n"), "{dec_cpp}");
+    assert!(dec_cpp.contains("#include <cstdio>\n"), "{dec_cpp}");
+    assert!(dec_cpp.contains("namespace math"), "{dec_cpp}");
+    assert!(dec_cpp.contains("struct Vec2"), "{dec_cpp}");
+    assert!(dec_cpp.contains("double math::Vec2::length() const"), "{dec_cpp}");
+    assert!(dec_cpp.contains("void math::Vec2::scale(double"), "{dec_cpp}");
+    assert!(dec_cpp.contains("int add_overloaded(int"), "{dec_cpp}");
+    assert!(dec_cpp.contains("double add_overloaded(double"), "{dec_cpp}");
+
+    let dec_cpp_path = temp_path("ml_demo_dec.cpp");
+    let dec_cpp_bin = temp_path("ml_demo_dec_bin");
+    std::fs::write(&dec_cpp_path, &dec_cpp).unwrap();
+    let cc_single = Command::new("g++")
+        .args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            dec_cpp_path.to_str().unwrap(),
+            "-o",
+            dec_cpp_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc_single.status.success(),
+        "C++ single-file output failed g++ -Wall -Wextra -Werror:\n{}\n--- CODE ---\n{}",
+        String::from_utf8_lossy(&cc_single.stderr),
+        dec_cpp
+    );
+    let orig_out = Command::new(&cpp_bin).output().unwrap();
+    let single_out = Command::new(&dec_cpp_bin).output().unwrap();
+    assert_eq!(orig_out.stdout, single_out.stdout);
+
+    // Multi-file `--split` C++ output (.hpp + .cpp) & g++ compile/link round-trip.
+    let split_dir = temp_path("ml_demo_split_cpp");
+    let _ = std::fs::remove_dir_all(&split_dir);
+    let split = eng.decompile_split("ml_demo", false, &cpp_opts).unwrap();
+    assert_eq!(split.header_name.as_deref(), Some("ml_demo.hpp"));
+    let written = split.write_to_dir(&split_dir).unwrap();
+    let fnames: Vec<&str> = split.files.iter().map(|f| f.filename.as_str()).collect();
+    for expected in [
+        "ml_demo.hpp",
+        "math_clamp_val.cpp",
+        "add_overloaded.cpp",
+        "add_overloaded_2.cpp",
+        "math_Vec2_length.cpp",
+        "math_Vec2_scale.cpp",
+        "main.cpp",
+    ] {
+        assert!(fnames.contains(&expected), "missing {expected} in {fnames:?}");
+    }
+    let cpp_files: Vec<String> = written
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("cpp"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let split_cpp_bin = temp_path("ml_demo_split_bin");
+    let cc_split = Command::new("g++")
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror"])
+        .args(&cpp_files)
+        .args(["-o", split_cpp_bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        cc_split.status.success(),
+        "C++ --split output failed g++ compile/link:\n{}",
+        String::from_utf8_lossy(&cc_split.stderr)
+    );
+    let split_out = Command::new(&split_cpp_bin).output().unwrap();
+    assert_eq!(orig_out.stdout, split_out.stdout);
+
+    // --- 2. C binary decompiled to C++ (`static_cast`, `nullptr`, `<cstdio>`/`<cstdlib>`/`<cstring>`) ---
+    let c_to_cpp_src = r#"
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Node { int val; struct Node *next; } Node;
+int list_sum(const Node *h) { int s = 0; while (h != NULL) { s += h->val; h = h->next; } return s; }
+char *dup_s(const char *s) { size_t n = strlen(s) + 1; char *p = (char *)malloc(n); memcpy(p, s, n); return p; }
+int main(void) { char *d = dup_s("C2CPP"); printf("%s %zu\n", d, strlen(d)); free(d); return 0; }
+"#;
+    let c2cpp_c = temp_path("c2cpp.c");
+    let c2cpp_bin = temp_path("c2cpp_bin");
+    let c2cpp_out = temp_path("c2cpp_dec.cpp");
+    let c2cpp_rebuilt = temp_path("c2cpp_rebuilt");
+    std::fs::write(&c2cpp_c, c_to_cpp_src).unwrap();
+    assert!(Command::new("gcc")
+        .args(["-O0", c2cpp_c.to_str().unwrap(), "-o", c2cpp_bin.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let c_eng = Engine::from_file(&c2cpp_bin).unwrap();
+    assert_eq!(c_eng.image.source_language, SourceLanguage::C);
+    let dec_c2cpp = c_eng.decompile_all(false, &cpp_opts).unwrap();
+    assert!(dec_c2cpp.contains("nullptr"), "expected nullptr in C++ mode:\n{dec_c2cpp}");
+    assert!(dec_c2cpp.contains("static_cast<char *>"), "expected static_cast<char *> in C++ mode:\n{dec_c2cpp}");
+    assert!(dec_c2cpp.contains("#include <cstdio>\n"), "{dec_c2cpp}");
+    assert!(dec_c2cpp.contains("#include <cstdlib>\n"), "{dec_c2cpp}");
+    assert!(dec_c2cpp.contains("#include <cstring>\n"), "{dec_c2cpp}");
+    std::fs::write(&c2cpp_out, &dec_c2cpp).unwrap();
+    let cc_c2cpp = Command::new("g++")
+        .args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            c2cpp_out.to_str().unwrap(),
+            "-o",
+            c2cpp_rebuilt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc_c2cpp.status.success(),
+        "C-to-C++ decompiled output failed g++:\n{}\n--- CODE ---\n{}",
+        String::from_utf8_lossy(&cc_c2cpp.stderr),
+        dec_c2cpp
+    );
+    assert_eq!(
+        Command::new(&c2cpp_bin).output().unwrap().stdout,
+        Command::new(&c2cpp_rebuilt).output().unwrap().stdout
+    );
+
+    // --- 3. Rust binary detection & v0 symbol demangling (when rustc is installed) ---
+    if Command::new("rustc").arg("--version").output().is_ok() {
+        let rs_src = temp_path("ml_rust.rs");
+        let rs_bin = temp_path("ml_rust_bin");
+        std::fs::write(
+            &rs_src,
+            "mod calc { pub fn triple(x: i32) -> i32 { x * 3 } }\nfn main() { println!(\"{}\", calc::triple(7)); }\n",
+        )
+        .unwrap();
+        if Command::new("rustc")
+            .args(["-C", "opt-level=0", rs_src.to_str().unwrap(), "-o", rs_bin.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let r_eng = Engine::from_file(&rs_bin).unwrap();
+            assert_eq!(r_eng.image.source_language, SourceLanguage::Rust);
+            assert!(r_eng.find_function("ml_rust::calc::triple").is_ok());
+        }
+    }
+
+    // --- 4. Go binary detection (when go is installed) ---
+    if Command::new("go").arg("version").output().is_ok() {
+        let go_src = temp_path("ml_go.go");
+        let go_bin = temp_path("ml_go_bin");
+        std::fs::write(
+            &go_src,
+            "package main\nimport \"fmt\"\nfunc main() { fmt.Println(42) }\n",
+        )
+        .unwrap();
+        if Command::new("go")
+            .args(["build", "-o", go_bin.to_str().unwrap(), go_src.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let g_eng = Engine::from_file(&go_bin).unwrap();
+            assert_eq!(g_eng.image.source_language, SourceLanguage::Go);
+        }
+    }
+}
+
+
 
 
 
